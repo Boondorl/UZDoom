@@ -1085,6 +1085,7 @@ set (PCH_SOURCES
 	common/thirdparty/libsmackerdec/src/HuffmanVLC.cpp
 	common/thirdparty/libsmackerdec/src/LogError.cpp
 	common/thirdparty/libsmackerdec/src/SmackerDecoder.cpp
+	common/engine/bytestream.cpp
 	common/engine/cycler.cpp
 	common/engine/d_event.cpp
 	common/engine/date.cpp
