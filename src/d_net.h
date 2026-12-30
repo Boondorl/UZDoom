@@ -20,6 +20,7 @@
 #ifndef __D_NET__
 #define __D_NET__
 
+#include "bytestream.h"
 #include "doomtype.h"
 #include "doomdef.h"
 #include "d_protocol.h"
@@ -50,21 +51,6 @@ enum EClientFlags
 	CF_MISSING = CF_MISSING_CON | CF_MISSING_SEQ,
 };
 
-class FDynamicBuffer
-{
-public:
-	FDynamicBuffer();
-	~FDynamicBuffer();
-
-	void SetData(const uint8_t* data, int len);
-	uint8_t* GetData(int* len = nullptr);
-	TArrayView<uint8_t> GetTArrayView();
-
-private:
-	uint8_t* m_Data;
-	int m_Len, m_BufferLen;
-};
-
 // New packet structure:
 //
 //  One byte for the net command flags.
@@ -90,8 +76,8 @@ struct FClientNetState
 {
 	// Networked client data.
 	struct FNetTic {
-		FDynamicBuffer	Data;
-		usercmd_t		Command;
+		ByteWriter	Data;
+		usercmd_t	Command;
 	} Tics[BACKUPTICS] = {};
 
 	// Local information about client.
@@ -117,8 +103,8 @@ struct FClientNetState
 	int ConsistencyAck = -1;					// Last consistency the client reported from us.
 	int LastVerifiedConsistency = -1;			// Last consistency we checked from this client. If < CurrentNetConsistency, run through them.
 	int CurrentNetConsistency = -1;				// Last consistency we got from this client.
-	int16_t NetConsistency[BACKUPTICS] = {};	// Consistencies we got from this client.
-	int16_t LocalConsistency[BACKUPTICS] = {};	// Local consistency of the client to check against.
+	uint16_t NetConsistency[BACKUPTICS] = {};	// Consistencies we got from this client.
+	uint16_t LocalConsistency[BACKUPTICS] = {};	// Local consistency of the client to check against.
 };
 
 // Create any new ticcmds and broadcast to other players.
@@ -141,10 +127,10 @@ void Net_WriteInt64(int64_t);
 void Net_WriteFloat(float);
 void Net_WriteDouble(double);
 void Net_WriteString(const char *);
-void Net_WriteBytes(const uint8_t *, int len);
+void Net_WriteBytes(std::span<const uint8_t> bytes);
 
-void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player);
-void Net_SkipCommand(int cmd, TArrayView<uint8_t>& stream);
+void Net_DoCommand(int cmd, ByteReader& stream, int player);
+void Net_SkipCommand(int cmd, ByteReader& stream);
 
 bool Net_CheckCutsceneReady();
 void Net_AdvanceCutscene();

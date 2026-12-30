@@ -36,6 +36,9 @@ inline constexpr int SMAXPLAYERS = static_cast<int>(MAXPLAYERS);
 EXTERN_FARG(host);
 EXTERN_FARG(join);
 
+class ByteReader;
+class ByteWriter;
+
 enum ENetConstants
 {
 	BACKUPTICS = 35 * 5,	// Remember up to 5 seconds of data.
@@ -112,8 +115,8 @@ extern bool netgame, multiplayer;
 extern int consoleplayer;
 extern int Net_Arbitrator;
 extern FClientStack NetworkClients;
-extern uint8_t NetBuffer[MAX_MSGLEN];
-extern size_t NetBufferLength;
+extern ByteWriter NetWriter;
+extern ByteReader NetReader;
 extern uint8_t TicDup;
 extern int RemoteClient;
 extern int MaxClients;

@@ -116,8 +116,8 @@ void CT_Stop();
 
 // PRIVATE FUNCTION PROTOTYPES ---------------------------------------------
 
-void G_ReadDemoTiccmd (usercmd_t *cmd, int player);
-void G_WriteDemoTiccmd (usercmd_t *cmd, int player, int buf);
+void G_ReadDemoTiccmd(usercmd_t& cmd, int player);
+void G_WriteDemoTiccmd(const usercmd_t& cmd, int player, int tic);
 void G_PlayerReborn (int player);
 
 void G_DoAutoSave ();
@@ -182,8 +182,8 @@ bool            demorecording;
 bool            demoplayback;
 bool            demonew; // [RH] Only used around G_InitNew for demos
 int             demover;
-TArray<uint8_t> demobuffer;
-TArrayView<uint8_t> demo_p;
+ByteWriter		demowriter = {};
+ByteReader		demoreader = {};
 
 bool            singledemo;      // quit after playing a demo from cmdline
 bool            precache = true; // if true, load all graphics at start
@@ -301,12 +301,6 @@ constexpr char  True[] = "true";
 
 static FRandom pr_dmspawn ("DMSpawn");
 static FRandom pr_pspawn ("PlayerSpawn");
-
-uint8_t         *democompspot;
-uint8_t         *demobodyspot;
-size_t          maxdemosize;
-uint8_t         *zdemformend; // end of FORM ZDEM chunk
-uint8_t         *zdembodyend; // end of ZDEM BODY chunk
 
 FIntCVarRef     *angleturn[4] = {&turnspeedwalkfast, &turnspeedsprintfast, &turnspeedwalkslow, &turnspeedsprintslow};
 int             flyspeed[2] = {1*256, 3*256};
@@ -1350,11 +1344,11 @@ void G_Ticker ()
 
 		RunPlayerCommands(client, curTic);
 		if (demorecording)
-			G_WriteDemoTiccmd(nextCmd, client, curTic);
+			G_WriteDemoTiccmd(*nextCmd, client, curTic);
 
 		players[client].oldbuttons = cmd->buttons;
 		if (demoplayback)
-			G_ReadDemoTiccmd(cmd, client);
+			G_ReadDemoTiccmd(*cmd, client);
 		else
 			memcpy(cmd, nextCmd, sizeof(usercmd_t));
 
@@ -2192,8 +2186,7 @@ void G_DoLoadGame ()
 	arc("importantcvars", cvar);
 	if (!cvar.IsEmpty())
 	{
-		auto vars_p = cvar.GetTArrayView();
-		C_ReadCVars(vars_p);
+		C_ReadCVars(cvar);
 	}
 	else
 	{
@@ -2586,30 +2579,28 @@ void G_DoSaveGame (bool okForQuicksave, bool forceQuicksave, FString filename, c
 // DEMO RECORDING
 //
 
-void G_ReadDemoTiccmd (usercmd_t *cmd, int player)
+void G_ReadDemoTiccmd(usercmd_t& cmd, int player)
 {
-	int id = DEM_BAD;
-
+	EDemoCommand id = DEM_BAD;
 	while (id != DEM_USERCMD && id != DEM_EMPTYUSERCMD)
 	{
-		if (!demorecording && demo_p.Data() >= zdembodyend)
+		if (!demorecording && demoreader.EndOfStream())
 		{
 			// nothing left in the BODY chunk, so end playback.
-			G_CheckDemoStatus ();
+			G_CheckDemoStatus();
 			break;
 		}
 
-		id = ReadInt8 (demo_p);
-
+		demoreader.Read<EDemoCommand>(id);
 		switch (id)
 		{
 		case DEM_STOP:
 			// end of demo stream
-			G_CheckDemoStatus ();
+			G_CheckDemoStatus();
 			break;
 
 		case DEM_USERCMD:
-			UnpackUserCmd (*cmd, cmd, demo_p);
+			UnpackUserCmd(cmd, &cmd, demoreader);
 			break;
 
 		case DEM_EMPTYUSERCMD:
@@ -2617,17 +2608,13 @@ void G_ReadDemoTiccmd (usercmd_t *cmd, int player)
 			break;
 
 		case DEM_DROPPLAYER:
-			{
-				uint8_t i = ReadInt8 (demo_p);
-				if (i < MAXPLAYERS)
-				{
-					playeringame[i] = false;
-				}
-			}
+			// This functionality seems completely broken, so don't touch the game state
+			// for now until disconnects/connects can be tracked properly.
+			demoreader.Skip<uint8_t>();
 			break;
 
 		default:
-			Net_DoCommand (id, demo_p, player);
+			Net_DoCommand(id, demoreader, player);
 			break;
 		}
 	}
@@ -2638,44 +2625,26 @@ CCMD (stop)
 	stoprecording = true;
 }
 
-void G_WriteDemoTiccmd (usercmd_t *cmd, int player, int buf)
+void G_WriteDemoTiccmd(const usercmd_t& cmd, int player, int tic)
 {
-	uint8_t *specdata;
-	int speclen;
-
 	if (stoprecording)
 	{ // use "stop" console command to end demo recording
-		G_CheckDemoStatus ();
+		G_CheckDemoStatus();
 		if (!netgame)
-		{
 			gameaction = ga_fullconsole;
-		}
 		return;
 	}
 
 	// [RH] Write any special "ticcmds" for this player to the demo
-	if ((specdata = ClientStates[player].Tics[buf % BACKUPTICS].Data.GetData (&speclen)) && !(gametic % TicDup))
-		WriteBytes(TArrayView(specdata, speclen), demo_p);
+	if (!(gametic % TicDup))
+	{
+		auto data = ClientStates[player].Tics[tic % BACKUPTICS].Data.GetStream();
+		if (!data.empty())
+			demowriter.WriteBytes(data);
+	}
 
 	// [RH] Now write out a "normal" ticcmd.
-	WriteUserCmdMessage (*cmd, &players[player].cmd, demo_p);
-
-	// [RH] Bigger safety margin
-	if (demo_p.Data() > demobuffer.Data() + demobuffer.Size() - 64)
-	{
-		ptrdiff_t pos = demo_p.Data() - demobuffer.Data();
-		ptrdiff_t spot = streamPos - demobuffer.Data();
-		ptrdiff_t comp = democompspot - demobuffer.Data();
-		ptrdiff_t body = demobodyspot - demobuffer.Data();
-		// [RH] Allocate more space for the demo
-		maxdemosize += 0x20000;
-		assert(maxdemosize < UINT_MAX);
-		demobuffer.Resize(static_cast<unsigned>(maxdemosize));
-		demo_p = TArrayView(demobuffer.Data() + pos, demobuffer.Size() - pos);
-		streamPos = demobuffer.Data() + spot;
-		democompspot = demobuffer.Data() + comp;
-		demobodyspot = demobuffer.Data() + body;
-	}
+	WriteUserCmdMessage(cmd, &players[player].cmd, demowriter);
 }
 
 
@@ -2683,14 +2652,12 @@ void G_WriteDemoTiccmd (usercmd_t *cmd, int player, int buf)
 //
 // G_RecordDemo
 //
-void G_RecordDemo (const char* name)
+void G_RecordDemo(const char* name)
 {
 	usergame = false;
 	demoname = name;
-	FixPathSeperator (demoname);
-	DefaultExtension (demoname, ".lmp");
-	maxdemosize = 0x20000;
-	demobuffer.Resize(0x20000);
+	FixPathSeperator(demoname);
+	DefaultExtension(demoname, ".lmp");
 	demorecording = true;
 }
 
@@ -2699,41 +2666,38 @@ void G_RecordDemo (const char* name)
 //      for earlier ZDEMs since I didn't want to bother supporting
 //      something that probably wasn't used much (if at all).
 
-void G_BeginRecording (const char *startmap)
+void G_BeginRecording(const char *startmap)
 {
-	unsigned int i;
-
-	if (startmap == NULL)
-	{
+	if (startmap == nullptr)
 		startmap = primaryLevel->MapName.GetChars();
-	}
-	demo_p = TArrayView(demobuffer.Data(), demobuffer.Size());
 
-	WriteInt32 (FORM_ID, demo_p); // Write FORM ID
-	AdvanceStream(demo_p, 4);     // Leave space for len
-	WriteInt32 (ZDEM_ID, demo_p); // Write ZDEM ID
+	demowriter.Clear();
+	WriteInt32(demowriter, FORM_ID); // Write FORM ID
+	if (!demowriter.Reserve<int32_t>("demosize")) // Leave space for len
+		I_FatalError("Failed to reserve size data for demo file");
+	demowriter.Mark();
+	WriteInt32(demowriter, ZDEM_ID); // Write ZDEM ID
 
 	// Write header chunk
-	StartChunk (ZDHD_ID, demo_p);
-	WriteInt16 (DEMOGAMEVERSION, demo_p); // Write ZDoom version
-	WriteInt8(2, demo_p);                 // Write minimum version needed to use this demo.
-	WriteInt8(3, demo_p);                 // (Useful?)
-
-	WriteString(startmap, demo_p);        // Write name of map demo was recorded on.
-	WriteInt32(rngseed, demo_p);          // Write RNG seed
-	WriteInt8(consoleplayer, demo_p);
-	FinishChunk (demo_p);
+	StartChunk(demowriter, ZDHD_ID);
+	WriteInt16(demowriter, DEMOGAMEVERSION); // Write ZDoom version
+	WriteInt8(demowriter, 2);                 // Write minimum version needed to use this demo.
+	WriteInt8(demowriter, 3);                 // (Useful?)
+	WriteString(demowriter, startmap);        // Write name of map demo was recorded on.
+	WriteInt32(demowriter, rngseed);          // Write RNG seed
+	WriteInt8(demowriter, consoleplayer);
+	FinishChunk(demowriter);
 
 	// Write player info chunks
-	for (i = 0; i < MAXPLAYERS; i++)
+	for (size_t i = 0u; i < MAXPLAYERS; ++i)
 	{
 		if (playeringame[i])
 		{
-			StartChunk(UINF_ID, demo_p);
-			WriteInt8((uint8_t)i, demo_p);
+			StartChunk(demowriter, UINF_ID);
+			WriteInt8(demowriter, i);
 			auto str = D_GetUserInfoStrings(i);
-			WriteFString(str, demo_p);
-			FinishChunk(demo_p);
+			WriteString(demowriter, str);
+			FinishChunk(demowriter);
 		}
 	}
 
@@ -2742,29 +2706,28 @@ void G_BeginRecording (const char *startmap)
 	// enough.
 	if (multiplayer)
 	{
-		StartChunk (NETD_ID, demo_p);
-		FinishChunk (demo_p);
+		StartChunk(demowriter, NETD_ID);
+		FinishChunk(demowriter);
 	}
 
 	// Write cvars chunk
-	StartChunk (VARS_ID, demo_p);
-	C_WriteCVars (demo_p, CVAR_SERVERINFO|CVAR_DEMOSAVE);
-	FinishChunk (demo_p);
+	StartChunk(demowriter, VARS_ID);
+	C_WriteCVars(demowriter, CVAR_SERVERINFO|CVAR_DEMOSAVE);
+	FinishChunk(demowriter);
 
 	// Write weapon ordering chunk
-	StartChunk (WEAP_ID, demo_p);
-	P_WriteDemoWeaponsChunk(demo_p);
-	FinishChunk (demo_p);
+	StartChunk(demowriter, WEAP_ID);
+	P_WriteDemoWeaponsChunk(demowriter);
+	FinishChunk(demowriter);
 
 	// Indicate body is compressed
-	StartChunk (COMP_ID, demo_p);
-	democompspot = demo_p.Data();
-	WriteInt32 (0, demo_p);
-	FinishChunk (demo_p);
+	StartChunk(demowriter, COMP_ID);
+	// This needs to be written back into later after the body is done.
+	demowriter.CopyReserve("chunksize", "compsize");
+	FinishChunk(demowriter);
 
 	// Begin BODY chunk
-	StartChunk (BODY_ID, demo_p);
-	demobodyspot = demo_p.Data();
+	StartChunk(demowriter, BODY_ID);
 }
 
 
@@ -2813,7 +2776,7 @@ UNSAFE_CCMD (timedemo)
 bool G_ProcessIFFDemo (FString &mapname)
 {
 	bool headerHit = false;
-	bool bodyHit = false;
+	uLong bodySize = 0u;
 	int numPlayers = 0;
 	int id, len;
 	unsigned int i;
@@ -2823,80 +2786,74 @@ bool G_ProcessIFFDemo (FString &mapname)
 	demoplayback = true;
 
 	for (i = 0; i < MAXPLAYERS; i++)
-		playeringame[i] = 0;
+		playeringame[i] = false;
 
-	len = ReadInt32 (demo_p);
-	zdemformend = demo_p.Data() + len + (len & 1);
+	len = ReadInt32(demoreader);
 
 	// Check to make sure this is a ZDEM chunk file.
 	// TODO: Support multiple FORM ZDEMs in a CAT. Might be useful.
 
-	id = ReadInt32 (demo_p);
+	id = ReadInt32(demoreader);
 	if (id != ZDEM_ID)
 	{
-		Printf ("Not a " GAMENAME " demo file!\n");
+		Printf("Not a " GAMENAME " demo file!\n");
 		return true;
 	}
 
 	// Process all chunks until a BODY chunk is encountered.
 
-	while (demo_p.Data() < zdemformend && !bodyHit)
+	while (!demoreader.EndOfStream() && !bodySize)
 	{
-		id = ReadInt32 (demo_p);
-		len = ReadInt32 (demo_p);
-		nextchunk = demo_p.Data() + len + (len & 1);
-		if (nextchunk > zdemformend)
-		{
-			Printf ("Demo is mangled!\n");
-			return true;
-		}
+		id = ReadInt32(demoreader);
+		len = ReadInt32(demoreader);
 
 		switch (id)
 		{
 		case ZDHD_ID:
 			headerHit = true;
 
-			demover = ReadInt16 (demo_p); // ZDoom version demo was created with
+			demover = ReadInt16(demoreader); // ZDoom version demo was created with
 			if (demover < MINDEMOVERSION)
 			{
-				Printf ("Demo requires an older version of " GAMENAME "!\n");
+				Printf("Demo requires an older version of " GAMENAME "!\n");
 				//return true;
 			}
-			if (ReadInt16 (demo_p) > DEMOGAMEVERSION) // Minimum ZDoom version
+			if (ReadInt16(demoreader) > DEMOGAMEVERSION) // Minimum ZDoom version
 			{
-				Printf ("Demo requires a newer version of " GAMENAME "!\n");
+				Printf("Demo requires a newer version of " GAMENAME "!\n");
 				return true;
 			}
 			if (demover >= 0x21a)
 			{
-				mapname = ReadStringConst(demo_p);
+				mapname = ReadString(demoreader);
 			}
 			else
 			{
-				mapname = FString((char*)demo_p.Data(), 8);
-				AdvanceStream(demo_p, 8);
+				char str[8] = {};
+				demoreader.ReadRange<char>(str);
+				mapname = FString(str, 8);
 			}
-			rngseed = ReadInt32 (demo_p);
+			rngseed = ReadInt32(demoreader);
 			// Only reset the RNG if this demo is not in conjunction with a savegame.
-			if (mapname[0] != 0)
+			if (mapname.IsNotEmpty())
 			{
-				FRandom::StaticClearRandom ();
+				FRandom::StaticClearRandom();
 			}
-			consoleplayer = ReadInt8(demo_p);
+			consoleplayer = ReadInt8(demoreader);
 			break;
 
 		case VARS_ID:
-			C_ReadCVars (demo_p);
+			C_ReadCVars(ReadString(demoreader));
 			break;
 
 		case UINF_ID:
-			i = ReadInt8 (demo_p);
+			i = ReadInt8(demoreader);
 			if (!playeringame[i])
 			{
-				playeringame[i] = 1;
-				numPlayers++;
+				playeringame[i] = true;
+				++numPlayers;
 			}
-			D_ReadUserInfoStrings (i, demo_p, false);
+			D_ReadUserInfoStrings(i, ReadString(demoreader), false);
 			break;
 
 		case NETD_ID:
@@ -2904,39 +2861,37 @@ bool G_ProcessIFFDemo (FString &mapname)
 			break;
 
 		case WEAP_ID:
-			P_ReadDemoWeaponsChunk(demo_p);
+			P_ReadDemoWeaponsChunk(demoreader);
 			break;
 
 		case BODY_ID:
-			bodyHit = true;
-			zdembodyend = demo_p.Data() + len;
+			bodySize = len;
 			break;
 
 		case COMP_ID:
-			uncompSize = ReadInt32 (demo_p);
+			uncompSize = ReadInt32(demoreader);
 			break;
 		}
 
-		if (!bodyHit)
-			demo_p = TArrayView(nextchunk, demo_p.Size() + demo_p.Data() - nextchunk);
+		if (!bodySize && (len & 1))
+			demoreader.Skip<uint8_t>();
 	}
 
 	if (!headerHit)
 	{
-		Printf ("Demo has no header!\n");
+		Printf("Demo has no header!\n");
 		return true;
 	}
 
 	if (!numPlayers)
 	{
-		Printf ("Demo has no players!\n");
+		Printf("Demo has no players!\n");
 		return true;
 	}
 
-	if (!bodyHit)
+	if (!bodySize)
 	{
-		zdembodyend = NULL;
-		Printf ("Demo has no BODY chunk!\n");
+		Printf("Demo has no BODY chunk!\n");
 		return true;
 	}
 
@@ -2946,15 +2901,18 @@ bool G_ProcessIFFDemo (FString &mapname)
 	if (uncompSize > 0)
 	{
 		auto uncompressed = TArray<uint8_t>(uncompSize, true);
-		int r = uncompress (uncompressed.Data(), &uncompSize, demo_p.Data(), uLong(zdembodyend - demo_p.Data()));
+		auto data = demoreader.GetStream(bodySize);
+		int r = uncompress(uncompressed.Data(), &uncompSize, (const uint8_t*)&data[0], data.size());
 		if (r != Z_OK)
 		{
 			Printf ("Could not decompress demo! %s\n", M_ZLibError(r).GetChars());
 			return true;
 		}
-		zdembodyend = uncompressed.Data() + uncompSize;
-		demobuffer = std::move(uncompressed);
-		demo_p = TArrayView(demobuffer.Data(), uncompSize);
+		demoreader.Set<uint8_t>({ uncompressed.Data(), uncompressed.Size() });
+	}
+	else
+	{
+		demoreader.Set(demoreader.GetStream());
 	}
 
 	return false;
@@ -2968,46 +2926,46 @@ void G_DoPlayDemo (void)
 	gameaction = ga_nothing;
 
 	// [RH] Allow for demos not loaded as lumps
+	TArray<uint8_t> buffer = {};
 	demolump = fileSystem.CheckNumForFullName (defdemoname.GetChars(), true);
 	if (demolump >= 0)
 	{
 		size_t demolen = fileSystem.FileLength (demolump);
-		demobuffer.Resize(static_cast<int>(demolen));
-		fileSystem.ReadFile (demolump, demobuffer.Data());
+		buffer.Resize(demolen);
+		fileSystem.ReadFile (demolump, buffer.Data());
 	}
 	else
 	{
-		FixPathSeperator (defdemoname);
-		DefaultExtension (defdemoname, ".lmp");
+		FixPathSeperator(defdemoname);
+		DefaultExtension(defdemoname, ".lmp");
 		FileReader fr;
 		if (!fr.OpenFile(defdemoname.GetChars()))
 		{
 			I_Error("Unable to open demo '%s'", defdemoname.GetChars());
 		}
 		size_t demolen = fr.GetLength();
-		demobuffer.Resize(static_cast<int>(demolen));
-		if (static_cast<size_t>(fr.Read(demobuffer.Data(), demolen)) != demolen)
+		buffer.Resize(demolen);
+		if (static_cast<size_t>(fr.Read(buffer.Data(), demolen)) != demolen)
 		{
 			I_Error("Unable to read demo '%s'", defdemoname.GetChars());
 		}
 	}
-	if (demobuffer.Size() < 4)
+	if (buffer.Size() < 4)
 	{ // Empty demo lump; return
 		return;
 	}
-	demo_p = TArrayView(demobuffer.Data(), demobuffer.Size());
+	demoreader.Set<uint8_t>({ buffer.Data(), buffer.Size() });
 
 	if (singledemo) Printf ("Playing demo %s\n", defdemoname.GetChars());
 
 	C_BackupCVars (); // [RH] Save cvars that might be affected by demo
 
-	if (ReadInt32 (demo_p) != FORM_ID)
+	if (ReadInt32(demoreader) != FORM_ID)
 	{
 		const char *eek = "Cannot play non-" GAMENAME " demos.\n";
 
 		C_ForgetCVars();
-		demobuffer.Resize(0);
-		demo_p = NULL;
+		demoreader.Clear();
 		if (singledemo)
 		{
 			I_Error ("%s", eek);
@@ -3084,7 +3042,7 @@ bool G_CheckDemoStatus (void)
 			endtime = I_GetTime () - starttime;
 
 		C_RestoreCVars (); // [RH] Restore cvars demo might have changed
-		demobuffer.Reset();
+		demoreader.Clear();
 
 		P_SetupWeapons_ntohton();
 		demoplayback = false;
@@ -3127,7 +3085,7 @@ bool G_CheckDemoStatus (void)
 
 	if (demorecording)
 	{
-		WriteInt8 (DEM_STOP, demo_p);
+		WriteInt8(demowriter, DEM_STOP);
 
 		if (demo_compress)
 		{
@@ -3135,31 +3093,31 @@ bool G_CheckDemoStatus (void)
 			// a compressed version. If the BODY successfully compresses, the
 			// contents of the COMP chunk will be changed to indicate the
 			// uncompressed size of the BODY.
-			uLong len = uLong(demo_p.Data() - demobodyspot);
+			auto data = demowriter.GetStream(true);
+			uLong len = data.size();
 			uLong outlen = (len + len/100 + 12);
 			TArray<Byte> compressed(outlen, true);
-			int r = compress2 (compressed.Data(), &outlen, demobodyspot, len, 9);
+			int r = compress2 (compressed.Data(), &outlen, (const uint8_t*)&data[0], len, 9);
 			if (r == Z_OK && outlen < len)
 			{
-				UncheckedWriteInt32 (len, &democompspot);
-				memcpy (demobodyspot, compressed.Data(), outlen);
-				demo_p = TArrayView(demobodyspot + outlen, demo_p.Size() + len - outlen);
+				demowriter.WriteReserved<int32_t>("compsize", len);
+				demowriter.Restore(true);
+				demowriter.WriteRange<Byte>({ compressed.Data(), compressed.Size() });
 			}
 		}
-		FinishChunk (demo_p);
-		uint8_t* formlen = demobuffer.Data() + 4;
-		UncheckedWriteInt32 (int(demo_p.Data() - demobuffer.Data() - 8), &formlen);
+		FinishChunk(demowriter);
+		demowriter.WriteReserved<int32_t>("demosize", demowriter.Size(true));
 
 		auto fw = FileWriter::Open(demoname.GetChars());
 		bool saved = false;
 		if (fw != nullptr)
 		{
-			const size_t size = demo_p.Data() - demobuffer.Data();
-			saved = fw->Write(demobuffer.Data(), size) == size;
+			const size_t size = demowriter.Size();
+			saved = fw->Write(&(demowriter.GetStream())[0], size) == size;
 			delete fw;
 			if (!saved) RemoveFile(demoname.GetChars());
 		}
-		demobuffer.Reset();
+		demowriter.Clear();
 		demorecording = false;
 		stoprecording = false;
 		if (saved)

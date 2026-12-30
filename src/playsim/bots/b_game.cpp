@@ -301,10 +301,10 @@ bool FCajunMaster::SpawnBot (const char *name, int color)
 	return true;
 }
 
-void FCajunMaster::TryAddBot (FLevelLocals *Level, TArrayView<uint8_t>& stream, int player)
+void FCajunMaster::TryAddBot (FLevelLocals *Level, ByteReader& stream, int player)
 {
 	int botshift = ReadInt8 (stream);
-	char *info = ReadString (stream);
+	FString info = ReadString (stream);
 	botskill_t skill;
 	skill.aiming = ReadInt8 (stream);
 	skill.perfection = ReadInt8 (stream);
@@ -324,7 +324,7 @@ void FCajunMaster::TryAddBot (FLevelLocals *Level, TArrayView<uint8_t>& stream, 
 		}
 	}
 
-	if (DoAddBot (Level, TArrayView((uint8_t*)info, static_cast<uint32_t>(strlen(info)+1)), skill))
+	if (DoAddBot (Level, info, skill))
 	{
 		//Increment this.
 		botnum++;
@@ -341,11 +341,16 @@ void FCajunMaster::TryAddBot (FLevelLocals *Level, TArrayView<uint8_t>& stream, 
 			thebot->inuse = BOTINUSE_No;
 		}
 	}
-
-	delete[] info;
 }
 
-bool FCajunMaster::DoAddBot (FLevelLocals *Level, TArrayView<uint8_t> info, botskill_t skill)
+void FCajunMaster::SkipAddBot(ByteReader& stream)
+{
+	SkipInt8(stream);
+	SkipString(stream);
+	SkipInt8(stream, 4u);
+}
+
+bool FCajunMaster::DoAddBot (FLevelLocals *Level, const FString& info, botskill_t skill)
 {
 	unsigned int bnum;
 

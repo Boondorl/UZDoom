@@ -26,6 +26,8 @@
 
 #include "a_pickups.h"
 class PClassActor;
+class ByteReader;
+class ByteWriter;
 
 class FWeaponSlot
 {
@@ -144,11 +146,12 @@ public:
 
 void P_PlaybackKeyConfWeapons(FWeaponSlots *slots);
 void Net_WriteWeapon(PClassActor *type);
-PClassActor *Net_ReadWeapon(TArrayView<uint8_t>& stream);
+PClassActor *Net_ReadWeapon(ByteReader& stream);
+void Net_SkipWeapon(ByteReader& stream);
 
 void P_SetupWeapons_ntohton();
-void P_WriteDemoWeaponsChunk(TArrayView<uint8_t>& demo);
-void P_ReadDemoWeaponsChunk(TArrayView<uint8_t>& demo);
+void P_WriteDemoWeaponsChunk(ByteWriter& demo);
+void P_ReadDemoWeaponsChunk(ByteReader& demo);
 
 
 enum class EBobStyle

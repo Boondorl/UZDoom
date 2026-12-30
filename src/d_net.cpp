@@ -71,7 +71,7 @@ EXTERN_FARG(loadgame);
 FARG(extratic, "Multiplayer", "Sends backup commands over the network", "",
 	"Causes " GAMENAME " to send a backup copy of every movement command across the network.");
 
-extern uint8_t		*demo_p;		// [RH] Special "ticcmds" get recorded in demos
+extern ByteReader demoreader;		// [RH] Special "ticcmds" get recorded in demos
 extern FString	savedescription;
 extern FString	savegamefile;
 
@@ -126,8 +126,7 @@ static int			StabilityTics[STABILITYTICS] = {};
 // playback as it means in the world running code itself all player commands are built the exact same way
 // instead of having to rely on pulling from the correct local buffers. It also ensures all commands are
 // executed over the net at the exact same tick.
-static size_t	LocalNetBufferSize = 0;
-static uint8_t	LocalNetBuffer[MAX_MSGLEN] = {};
+static ByteReader LocalNetBuffer = {};
 
 static uint8_t	CurrentLobbyID = 0u;	// Ignore commands not from this lobby (useful when transitioning levels).
 static int		LastGameUpdate = 0;		// Track the last time the game actually ran the world.
@@ -157,7 +156,7 @@ void D_ProcessEvents(void);
 void G_BuildTiccmd(usercmd_t *cmd);
 void D_DoAdvanceDemo(void);
 
-static void RunScript(TArrayView<uint8_t>& stream, AActor *pawn, int snum, int argn, int always);
+static void RunScript(ByteReader& stream, AActor *pawn, int snum, int argn, int always);
 
 extern	bool	 advancedemo;
 
@@ -213,69 +212,29 @@ CUSTOM_CVAR(Int, cl_debugprediction, 0, CVAR_CHEAT)
 // Used to write out all network events that occured leading up to the next tick.
 static struct NetEventData
 {
-	struct FStream {
-		uint8_t* Stream;
-		size_t Used = 0;
-
-		FStream()
-		{
-			Grow(256);
-		}
-
-		~FStream()
-		{
-			if (Stream != nullptr)
-				M_Free(Stream);
-		}
-
-		void Grow(size_t size)
-		{
-			Stream = (uint8_t*)M_Realloc(Stream, size);
-		}
-	} Streams[BACKUPTICS];
-
 private:
-	size_t CurrentSize = 0;
-	size_t MaxSize = 256;
-	int CurrentClientTic = 0;
-
-	// Make more room for special Command.
-	void GetMoreBytes(size_t newSize)
-	{
-		MaxSize = max<size_t>(MaxSize * 2, newSize + 30);
-
-		DPrintf(DMSG_NOTIFY, "Expanding special size to %zu\n", MaxSize);
-
-		for (auto& stream : Streams)
-			stream.Grow(MaxSize);
-
-		CurrentStream = Streams[CurrentClientTic % BACKUPTICS].Stream + CurrentSize;
-	}
-
-	void AddBytes(size_t bytes)
-	{
-		if (CurrentSize + bytes >= MaxSize)
-			GetMoreBytes(CurrentSize + bytes);
-
-		CurrentSize += bytes;
-	}
+	ByteWriter Streams[BACKUPTICS] = {};
+	int CurrentClientTic = -1;
 
 public:
-	uint8_t* CurrentStream = nullptr;
+	const ByteWriter* GetStream(int tic = -1) const
+	{
+		if (tic < 0)
+			tic = CurrentClientTic;
+		return tic >= 0 ? &Streams[tic % BACKUPTICS] : nullptr;
+	}
 
 	// Boot up does some faux network events so we need to wait until after
 	// everything is initialized to actually set up the network stream.
 	void InitializeEventData()
 	{
-		CurrentStream = Streams[0].Stream;
-		CurrentSize = 0;
+		CurrentClientTic = 0;
 	}
 
 	void ResetStream()
 	{
 		CurrentClientTic = ClientTic / TicDup;
-		CurrentStream = Streams[CurrentClientTic % BACKUPTICS].Stream;
-		CurrentSize = 0;
+		Streams[CurrentClientTic % BACKUPTICS].Reset();
 	}
 
 	void NewClientTic()
@@ -284,80 +243,64 @@ public:
 		if (CurrentClientTic == tic)
 			return;
 
-		Streams[CurrentClientTic % BACKUPTICS].Used = CurrentSize;
-
 		CurrentClientTic = tic;
-		CurrentStream = Streams[tic % BACKUPTICS].Stream;
-		CurrentSize = 0;
+		Streams[tic % BACKUPTICS].Reset();
+	}
+
+	// TODO: Remove this function once the cvar functionality is rewritten to have better
+	// type safety.
+	void WriteBytes(std::span<const uint8_t> bytes)
+	{
+		if (CurrentClientTic >= 0)
+			Streams[CurrentClientTic % BACKUPTICS].WriteRange<uint8_t>(bytes);
 	}
 
 	NetEventData& operator<<(uint8_t it)
 	{
-		if (CurrentStream != nullptr)
-		{
-			AddBytes(1);
-			UncheckedWriteInt8(it, &CurrentStream);
-		}
+		if (CurrentClientTic >= 0)
+			WriteInt8(Streams[CurrentClientTic % BACKUPTICS], it);
 		return *this;
 	}
 
 	NetEventData& operator<<(int16_t it)
 	{
-		if (CurrentStream != nullptr)
-		{
-			AddBytes(2);
-			UncheckedWriteInt16(it, &CurrentStream);
-		}
+		if (CurrentClientTic >= 0)
+			WriteInt16(Streams[CurrentClientTic % BACKUPTICS], it);
 		return *this;
 	}
 
 	NetEventData& operator<<(int32_t it)
 	{
-		if (CurrentStream != nullptr)
-		{
-			AddBytes(4);
-			UncheckedWriteInt32(it, &CurrentStream);
-		}
+		if (CurrentClientTic >= 0)
+			WriteInt32(Streams[CurrentClientTic % BACKUPTICS], it);
 		return *this;
 	}
 
 	NetEventData& operator<<(int64_t it)
 	{
-		if (CurrentStream != nullptr)
-		{
-			AddBytes(8);
-			UncheckedWriteInt64(it, &CurrentStream);
-		}
+		if (CurrentClientTic >= 0)
+			WriteInt64(Streams[CurrentClientTic % BACKUPTICS], it);
 		return *this;
 	}
 
 	NetEventData& operator<<(float it)
 	{
-		if (CurrentStream != nullptr)
-		{
-			AddBytes(4);
-			UncheckedWriteFloat(it, &CurrentStream);
-		}
+		if (CurrentClientTic >= 0)
+			WriteFloat(Streams[CurrentClientTic % BACKUPTICS], it);
 		return *this;
 	}
 
 	NetEventData& operator<<(double it)
 	{
-		if (CurrentStream != nullptr)
-		{
-			AddBytes(8);
-			UncheckedWriteDouble(it, &CurrentStream);
-		}
+		if (CurrentClientTic >= 0)
+			WriteDouble(Streams[CurrentClientTic % BACKUPTICS], it);
 		return *this;
 	}
 
-	NetEventData& operator<<(const char *it)
+	NetEventData& operator<<(const char* it)
 	{
-		if (CurrentStream != nullptr)
-		{
-			AddBytes(strlen(it) + 1);
-			UncheckedWriteString(it, &CurrentStream);
-		}
+		if (CurrentClientTic >= 0)
+			WriteString(Streams[CurrentClientTic % BACKUPTICS], it);
 		return *this;
 	}
 } NetEvents;
@@ -371,7 +314,8 @@ void Net_ClearBuffers()
 	for (unsigned int i = 0; i < MAXPLAYERS; ++i)
 	{
 		playeringame[i] = false;
-		players[i].waiting = (players[i].inconsistant = false);
+		players[i].inconsistant = 0;
+		players[i].waiting = false;
 
 		auto& state = ClientStates[i];
 		state.AverageLatency = state.CurrentLatency = 0u;
@@ -385,15 +329,16 @@ void Net_ClearBuffers()
 		state.Flags = 0;
 
 		for (int j = 0; j < BACKUPTICS; ++j)
-			state.Tics[j].Data.SetData(nullptr, 0);
+			state.Tics[j].Data.Clear();
 	}
 
 	P_ClearPredictionData();
-	NetBufferLength = 0u;
+	NetWriter.Clear();
+	NetReader.Clear();
+	LocalNetBuffer.Clear();
 	RemoteClient = -1;
 	MaxClients = TicDup = 1u;
 	consoleplayer = 0;
-	LocalNetBufferSize = 0u;
 	Net_Arbitrator = 0;
 
 	LagState = LAG_NONE;
@@ -586,41 +531,53 @@ void Net_SetWaiting()
 
 // [RH] Rewritten to properly calculate the packet size
 //		with our variable length Command.
-static size_t GetNetBufferSize()
+static size_t GetNetBufferSize(ByteReader& stream)
 {
-	const auto type = GetPacketType(NetBuffer[0]);
+	stream.Reset();
+	const auto packetData = stream.Read<uint8_t>();
+	const auto type = GetPacketType(packetData);
 	if (type == NCMD_DISCONNECT)
-		return 1 + (RemoteClient == Net_Arbitrator);
+	{
+		stream.Reset();
+		return 1u + (RemoteClient == Net_Arbitrator);
+	}
 	// TODO: Need a skipper for this.
 	if (type == NCMD_CONNECT)
-		return NetBufferLength;
+	{
+		stream.Reset();
+		return stream.Capacity();
+	}
 	if (type == NCMD_LATENCY || type == NCMD_LATENCY_ACK)
-		return 2;
+	{
+		stream.Reset();
+		return 2u;
+	}
 
 	if (type == NCMD_LEVEL_READY)
 	{
-		int bytes = 2;
+		size_t bytes = 2u;
 		if (RemoteClient == Net_Arbitrator)
-			bytes += 2;
+			bytes += 2u;
 
+		stream.Reset();
 		return bytes;
 	}
 
 	// Header info
-	const auto flags = GetPacketFlags(NetBuffer[0]);
-	unsigned int totalBytes = 10;
+	const auto flags = GetPacketFlags(packetData);
+	stream.Skip<int32_t>(2u);
 	if (flags & NCMD_FLAG_QUITTERS)
-		totalBytes += NetBuffer[totalBytes] + 1;
+		stream.Skip<uint8_t>(stream.Read<uint8_t>());
 
-	const int playerCount = NetBuffer[totalBytes++];
-	const int numTics = NetBuffer[totalBytes++];
+	const int playerCount = stream.Read<uint8_t>();
+	const int numTics = stream.Read<uint8_t>();
 	if (numTics > 0)
-		totalBytes += 4;
-	const int ranTics = NetBuffer[totalBytes++];
+		stream.Skip<int32_t>();
+	const int ranTics = stream.Read<uint8_t>();
 	if (ranTics > 0)
-		totalBytes += 4;
+		stream.Skip<int32_t>();
 	// Stability buffer/commands ahead
-	++totalBytes;
+	stream.Skip<uint8_t>();
 
 	// Minimum additional packet size per player:
 	// 1 byte for player number
@@ -628,44 +585,46 @@ static size_t GetNetBufferSize()
 	int padding = 1;
 	if (RemoteClient == Net_Arbitrator)
 		padding += 2;
-	if (NetBufferLength < totalBytes + playerCount * padding)
-		return totalBytes + playerCount * padding;
+	if (stream.Capacity() < stream.Parsed() + playerCount * padding)
+		return stream.Parsed() + playerCount * padding;
 
-	TArrayView<uint8_t> skipper = TArrayView(&NetBuffer[totalBytes], MAX_MSGLEN - totalBytes);
 	for (int p = 0; p < playerCount; ++p)
 	{
-		AdvanceStream(skipper, 1);
+		stream.Skip<uint8_t>();
 		if (RemoteClient == Net_Arbitrator)
-			AdvanceStream(skipper, 2);
+			stream.Skip<uint16_t>();
 
 		for (int i = 0; i < ranTics; ++i)
-			AdvanceStream(skipper, 3);
+		{
+			stream.Skip<uint8_t>();
+			stream.Skip<uint16_t>();
+		}
 
 		for (int i = 0; i < numTics; ++i)
 		{
-			AdvanceStream(skipper, 1);
-			SkipUserCmdMessage(skipper);
+			stream.Skip<uint8_t>();
+			SkipUserCmdMessage(stream);
 		}
 	}
 
-	return int(skipper.Data() - NetBuffer);
+	const auto total = stream.Parsed();
+	stream.Reset();
+	return total;
 }
 
 //
 // HSendPacket
 //
-static void HSendPacket(int client, size_t size)
+static void HSendPacket(int client)
 {
 	// This data already exists locally in the demo file, so don't write it out.
 	if (demoplayback)
 		return;
 
 	RemoteClient = client;
-	NetBufferLength = size;
 	if (client == consoleplayer)
 	{
-		memcpy(LocalNetBuffer, NetBuffer, size);
-		LocalNetBufferSize = size;
+		LocalNetBuffer.Set(NetWriter.GetStream());
 		return;
 	}
 
@@ -682,12 +641,11 @@ static bool HGetPacket()
 	if (demoplayback)
 		return false;
 
-	if (LocalNetBufferSize)
+	if (LocalNetBuffer.Capacity())
 	{
-		memcpy(NetBuffer, LocalNetBuffer, LocalNetBufferSize);
-		NetBufferLength = LocalNetBufferSize;
+		NetReader.Move(LocalNetBuffer);
 		RemoteClient = consoleplayer;
-		LocalNetBufferSize = 0u;
+		LocalNetBuffer.Clear();
 		return true;
 	}
 
@@ -698,10 +656,10 @@ static bool HGetPacket()
 	if (RemoteClient == -1)
 		return false;
 
-	size_t sizeCheck = GetNetBufferSize();
-	if (NetBufferLength != sizeCheck)
+	size_t sizeCheck = GetNetBufferSize(NetReader);
+	if (NetReader.Capacity() != sizeCheck)
 	{
-		Printf("Incorrect packet size %zu (expected %zu)\n", NetBufferLength, sizeCheck);
+		Printf("Incorrect packet size %zu (expected %zu)\n", NetReader.Capacity(), sizeCheck);
 		return false;
 	}
 
@@ -779,12 +737,11 @@ static void CheckLevelStart(int client, int delayTics)
 		if (consoleplayer == Net_Arbitrator && client != consoleplayer)
 		{
 			// Someone might've missed the previous packet, so resend it just in case.
-			NetBuffer[0] = NCMD_LEVEL_READY;
-			NetBuffer[1] = CurrentLobbyID;
-			NetBuffer[2] = 0;
-			NetBuffer[3] = 0;
-
-			HSendPacket(client, 4);
+			NetWriter.Reset();
+			NetWriter.Write<ENetPacketType>(NCMD_LEVEL_READY);
+			NetWriter.Write<uint8_t>(CurrentLobbyID);
+			NetWriter.Write<uint16_t>(0u);
+			HSendPacket(client);
 		}
 
 		return;
@@ -812,14 +769,17 @@ static void CheckLevelStart(int client, int delayTics)
 		// Beyond this point a player is likely lagging out anyway.
 		constexpr uint16_t LatencyCap = 350u;
 
-		NetBuffer[0] = NCMD_LEVEL_READY;
-		NetBuffer[1] = CurrentLobbyID;
-		uint16_t highestAvg = 0u;
 		// Wait for enough latency info to be accepted so a better average
 		// can be calculated for everyone.
 		if (FullLatencyCycle > 0)
 			return;
 
+		NetWriter.Reset();
+		NetWriter.Write<ENetPacketType>(NCMD_LEVEL_READY);
+		NetWriter.Write<uint8_t>(CurrentLobbyID);
+		NetWriter.Mark();
+
+		uint16_t highestAvg = 0u;
 		for (auto client : NetworkClients)
 		{
 			if (client == Net_Arbitrator)
@@ -837,10 +797,9 @@ static void CheckLevelStart(int client, int delayTics)
 			if (client != Net_Arbitrator)
 				delay = int(floor((highestAvg - min<uint16_t>(ClientStates[client].AverageLatency, LatencyCap)) * MS2Sec * TICRATE));
 
-			NetBuffer[2] = (delay << 8);
-			NetBuffer[3] = delay;
-
-			HSendPacket(client, 4);
+			NetWriter.Write<uint16_t>(delay);
+			HSendPacket(client);
+			NetWriter.Restore(true);
 		}
 	}
 }
@@ -863,11 +822,12 @@ static void GetPackets()
 	{
 		const int clientNum =  RemoteClient;
 		auto& clientState = ClientStates[clientNum];
-		const auto type = GetPacketType(NetBuffer[0]);
+		const auto packetInfo = NetReader.Read<uint8_t>();
+		const auto type = GetPacketType(packetInfo);
 
 		if (type == NCMD_DISCONNECT)
 		{
-			ClientQuit(clientNum, clientNum == Net_Arbitrator ? NetBuffer[1] : -1);
+			ClientQuit(clientNum, clientNum == Net_Arbitrator ? NetReader.Read<uint8_t>() : -1);
 			continue;
 		}
 
@@ -887,14 +847,14 @@ static void GetPackets()
 			}
 
 			if (i >= latencyAcks.Size())
-				latencyAcks.Push({ clientNum, NetBuffer[1] });
+				latencyAcks.Push({ clientNum, NetReader.Read<uint8_t>() });
 
 			continue;
 		}
 
 		if (type == NCMD_LATENCY_ACK)
 		{
-			if (NetBuffer[1] == clientState.CurrentLatency)
+			if (NetReader.Read<uint8_t>() == clientState.CurrentLatency)
 			{
 				clientState.RecvTime[clientState.CurrentLatency++ % MAXSENDTICS] = I_msTime();
 				clientState.bNewLatency = true;
@@ -905,11 +865,11 @@ static void GetPackets()
 
 		if (type == NCMD_LEVEL_READY)
 		{
-			if (NetBuffer[1] == CurrentLobbyID)
+			if (NetReader.Read<uint8_t>() == CurrentLobbyID)
 			{
 				int delay = 0;
 				if (clientNum == Net_Arbitrator)
-					delay = (NetBuffer[2] << 8) | NetBuffer[3];
+					delay = NetReader.Read<uint16_t>();
 
 				CheckLevelStart(clientNum, delay);
 			}
@@ -917,63 +877,68 @@ static void GetPackets()
 			continue;
 		}
 
-		const auto flags = GetPacketFlags(NetBuffer[0]);
+		const auto flags = GetPacketFlags(packetInfo);
+		const auto lobbyID = NetReader.Read<uint8_t>();
 		if (flags & NCMD_FLAG_RETRANSMIT)
 		{
-			clientState.ResendID = NetBuffer[1];
+			clientState.ResendID = lobbyID;
 			clientState.Flags |= CF_RETRANSMIT;
 		}
 
-		const bool validID = NetBuffer[1] == CurrentLobbyID;
+		const bool validID = lobbyID == CurrentLobbyID;
 		if (validID)
 		{
 			clientState.Flags |= CF_UPDATED;
-			clientState.SequenceAck = (NetBuffer[2] << 24) | (NetBuffer[3] << 16) | (NetBuffer[4] << 8) | NetBuffer[5];
+			NetReader.Read<int32_t>(clientState.SequenceAck);
+		}
+		else
+		{
+			NetReader.Skip<int32_t>();
 		}
 
-		const int consistencyAck = (NetBuffer[6] << 24) | (NetBuffer[7] << 16) | (NetBuffer[8] << 8) | NetBuffer[9];
-
-		int curByte = 10;
+		const int consistencyAck = NetReader.Read<int32_t>();
 		if (flags & NCMD_FLAG_QUITTERS)
 		{
-			int numPlayers = NetBuffer[curByte++];
+			const int numPlayers = NetReader.Read<uint8_t>();
 			for (int i = 0; i < numPlayers; ++i)
-				DisconnectClient(NetBuffer[curByte++]);
+				DisconnectClient(NetReader.Read<uint8_t>());
 		}
 
-		const int playerCount = NetBuffer[curByte++];
+		const int playerCount = NetReader.Read<uint8_t>();
 
 		int baseSequence = -1;
-		const int totalTics = NetBuffer[curByte++];
+		const int totalTics = NetReader.Read<uint8_t>();
 		if (totalTics > 0)
-			baseSequence = (NetBuffer[curByte++] << 24) | (NetBuffer[curByte++] << 16) | (NetBuffer[curByte++] << 8) | NetBuffer[curByte++];
+			NetReader.Read<int32_t>(baseSequence);
 
 		int baseConsistency = -1;
-		const int ranTics = NetBuffer[curByte++];
+		const int ranTics = NetReader.Read<uint8_t>();
 		if (ranTics > 0)
-			baseConsistency = (NetBuffer[curByte++] << 24) | (NetBuffer[curByte++] << 16) | (NetBuffer[curByte++] << 8) | NetBuffer[curByte++];
+			NetReader.Read<int32_t>(baseConsistency);
 
+		NetReader.Mark();
 		if (validID)
 		{
 			if (clientNum == Net_Arbitrator)
-				CommandsAhead = NetBuffer[curByte];
+				CommandsAhead = NetReader.Read<uint8_t>();
 			else if (consoleplayer == Net_Arbitrator)
-				clientState.StabilityBuffer = NetBuffer[curByte];
+				NetReader.Read<uint8_t>(clientState.StabilityBuffer);
 		}
-		++curByte;
+		NetReader.Restore();
+		NetReader.Skip<uint8_t>();
 
 		for (int p = 0; p < playerCount; ++p)
 		{
-			const int pNum = NetBuffer[curByte++];
+			const int pNum = NetReader.Read<uint8_t>();
 			auto& pState = ClientStates[pNum];
 
 			// This gets sent over per-player so latencies are correctly displayed.
 			if (clientNum == Net_Arbitrator)
 			{
 				if (consoleplayer != Net_Arbitrator)
-					pState.AverageLatency = (NetBuffer[curByte++] << 8) | NetBuffer[curByte++];
+					NetReader.Read<uint16_t>(pState.AverageLatency);
 				else
-					curByte += 2;
+					NetReader.Skip<uint16_t>();
 			}
 
 			// Make sure the host doesn't update a player's last consistency ack with their own data.
@@ -983,12 +948,9 @@ static void GetPackets()
 				pState.ConsistencyAck = consistencyAck;
 			}
 
-			TArray<int16_t> consistencies = {};
+			TArray<uint16_t> consistencies = {};
 			for (int r = 0; r < ranTics; ++r)
-			{
-				int ofs = NetBuffer[curByte++];
-				consistencies.Insert(ofs, (NetBuffer[curByte++] << 8) | NetBuffer[curByte++]);
-			}
+				consistencies.Insert(NetReader.Read<uint8_t>(), NetReader.Read<uint16_t>());
 
 			for (size_t i = 0u; i < consistencies.Size(); ++i)
 			{
@@ -1009,19 +971,16 @@ static void GetPackets()
 			// Each tic within a given packet is given a sequence number to ensure that things were put
 			// back together correctly. Normally this wouldn't matter as much but since we need to keep
 			// clients in lock step a misordered packet will instantly cause a desync.
-			TArray<TArrayView<uint8_t>> data = {}; // each contained TArrayView represents a packet.
+			TArray<ByteReader> data = {}; // each contained TArrayView represents a packet.
 			for (int t = 0; t < totalTics; ++t)
 			{
 				// Try and reorder the tics if they're all there but end up out of order.
-				const int ofs = NetBuffer[curByte++];
+				const int ofs = NetReader.Read<uint8_t>();
 
-				TArrayView<uint8_t> skipper = TArrayView(&NetBuffer[curByte], MAX_MSGLEN - curByte);
-				SkipUserCmdMessage(skipper);
-
-				TArrayView<uint8_t> packet = TArrayView(&NetBuffer[curByte], skipper.Data() - &NetBuffer[curByte]);
-				data.Insert(ofs, packet);
-
-				curByte += skipper.Data() - &NetBuffer[curByte];
+				NetReader.Mark();
+				SkipUserCmdMessage(NetReader);
+				data.Insert(ofs, NetReader.GetParsed(true));
+				NetReader.UndoMark();
 			}
 
 			// If it's from a previous waiting period, the commands are no longer relevant.
@@ -1037,7 +996,7 @@ static void GetPackets()
 
 				// Skipped a command. Packet likely got corrupted while being put back together, so have
 				// the client send over the properly ordered commands.
-				if (seq > pState.CurrentSequence + 1 || data[i] == nullptr)
+				if (seq > pState.CurrentSequence + 1 || !data[i].Capacity())
 				{
 					clientState.Flags |= CF_MISSING_SEQ;
 					break;
@@ -1061,9 +1020,10 @@ static void GetPackets()
 
 	for (const auto& ack : latencyAcks)
 	{
-		NetBuffer[0] = NCMD_LATENCY_ACK;
-		NetBuffer[1] = ack.Seq;
-		HSendPacket(ack.Client, 2);
+		NetWriter.Reset();
+		NetWriter.Write<ENetPacketType>(NCMD_LATENCY_ACK);
+		NetWriter.Write<uint8_t>(ack.Seq);
+		HSendPacket(ack.Client);
 	}
 }
 
@@ -1099,9 +1059,10 @@ static void SendHeartbeat()
 			state.bNewLatency = false;
 		}
 
-		NetBuffer[0] = NCMD_LATENCY;
-		NetBuffer[1] = state.CurrentLatency;
-		HSendPacket(client, 2);
+		NetWriter.Reset();
+		NetWriter.Write<ENetPacketType>(NCMD_LATENCY);
+		NetWriter.Write<uint8_t>(state.CurrentLatency);
+		HSendPacket(client);
 	}
 }
 
@@ -1162,7 +1123,7 @@ static uint32_t StaticSumSeeds()
 		pr_damagemobj.Seed();
 }
 
-static int16_t CalculateConsistency(int client, uint32_t seed)
+static uint16_t CalculateConsistency(int client, uint32_t seed)
 {
 	if (players[client].mo != nullptr)
 	{
@@ -1171,7 +1132,7 @@ static int16_t CalculateConsistency(int client, uint32_t seed)
 	}
 
 	// Zero value consistencies are seen as invalid, so always have a valid value.
-	return (seed & 0xFFFF) ? seed : 1;
+	return (seed & 0xFFFF) ? seed : 1u;
 }
 
 // Ran a tick, so prep the next consistencies to send out.
@@ -1357,9 +1318,10 @@ void NetUpdate(int tics)
 			{
 				if (consoleplayer != Net_Arbitrator && IsMapLoaded())
 				{
-					NetBuffer[0] = NCMD_LEVEL_READY;
-					NetBuffer[1] = CurrentLobbyID;
-					HSendPacket(Net_Arbitrator, 2);
+					NetWriter.Reset();
+					NetWriter.Write<ENetPacketType>(NCMD_LEVEL_READY);
+					NetWriter.Write<uint8_t>(CurrentLobbyID);
+					HSendPacket(Net_Arbitrator);
 				}
 			}
 		}
@@ -1558,11 +1520,13 @@ void NetUpdate(int tics)
 		if ((curState.Flags & CF_QUIT) || (resendOnly && !(curState.Flags & (CF_RETRANSMIT | CF_MISSING))))
 			continue;
 
+		NetWriter.Reset();
+		NetWriter.Reserve<uint8_t>("info");
 		const bool isSelf = client == consoleplayer;
-		NetBuffer[0] = (curState.Flags & CF_MISSING) ? NCMD_FLAG_RETRANSMIT : 0;
+		unsigned flags = (curState.Flags & CF_MISSING) ? NCMD_FLAG_RETRANSMIT : 0;
 		curState.Flags &= ~CF_MISSING;
 
-		NetBuffer[1] = (curState.Flags & CF_RETRANSMIT_SEQ) ? curState.ResendID : CurrentLobbyID;
+		NetWriter.Write<uint8_t>((curState.Flags & CF_RETRANSMIT_SEQ) ? curState.ResendID : CurrentLobbyID);
 		int lastSeq = curState.CurrentSequence;
 		int lastCon = curState.CurrentNetConsistency;
 		if (consoleplayer != Net_Arbitrator)
@@ -1579,15 +1543,9 @@ void NetUpdate(int tics)
 			}
 		}
 		// Last sequence we got from this client.
-		NetBuffer[2] = (lastSeq >> 24);
-		NetBuffer[3] = (lastSeq >> 16);
-		NetBuffer[4] = (lastSeq >> 8);
-		NetBuffer[5] = lastSeq;
+		NetWriter.Write<int32_t>(lastSeq);
 		// Last consistency we got from this client.
-		NetBuffer[6] = (lastCon >> 24);
-		NetBuffer[7] = (lastCon >> 16);
-		NetBuffer[8] = (lastCon >> 8);
-		NetBuffer[9] = lastCon;
+		NetWriter.Write<int32_t>(lastCon);
 
 		if (curState.Flags & CF_RETRANSMIT_SEQ)
 		{
@@ -1616,6 +1574,7 @@ void NetUpdate(int tics)
 		if (isSelf || !ticLoops)
 			ticLoops = 1;
 
+		NetWriter.Mark();
 		const int maxPlayerLoops = isSelf ? 1 : playerLoops;
 		int totalQuits = quitters;
 		for (int tLoops = 0, curTicOfs = 0; tLoops < ticLoops; ++tLoops, curTicOfs += maxCommands)
@@ -1625,21 +1584,21 @@ void NetUpdate(int tics)
 				size_t size = 10;
 				if (totalQuits > 0)
 				{
-					NetBuffer[0] |= NCMD_FLAG_QUITTERS;
-					NetBuffer[size++] = totalQuits;
+					flags |= NCMD_FLAG_QUITTERS;
+					NetWriter.Write<uint8_t>(totalQuits);
 					for (int i = 0; i < totalQuits; ++i)
-						NetBuffer[size++] = quitNums[i];
+						NetWriter.Write<uint8_t>(quitNums[i]);
 
 					totalQuits = 0;
 				}
 				else
 				{
-					NetBuffer[0] &= ~NCMD_FLAG_QUITTERS;
+					flags &= ~NCMD_FLAG_QUITTERS;
 				}
 
 				int playerNums[MAXPLAYERS];
 				int playerCount = isSelf ? players : min<int>(players - curPlayerOfs, MaxPlayersPerPacket);
-				NetBuffer[size++] = playerCount;
+				NetWriter.Write<uint8_t>(playerCount);
 				if (players > 1)
 				{
 					int i = 0;
@@ -1669,14 +1628,9 @@ void NetUpdate(int tics)
 						curState.ResendSequenceFrom = -1;
 				}
 
-				NetBuffer[size++] = sendTics;
+				NetWriter.Write<uint8_t>(sendTics);
 				if (sendTics > 0)
-				{
-					NetBuffer[size++] = (sequenceNum + curTicOfs) >> 24;
-					NetBuffer[size++] = (sequenceNum + curTicOfs) >> 16;
-					NetBuffer[size++] = (sequenceNum + curTicOfs) >> 8;
-					NetBuffer[size++] = sequenceNum + curTicOfs;
-				}
+					NetWriter.Write<int32_t>(sequenceNum + curTicOfs);
 
 				int sendCon = isSelf ? ran : clamp<int>(ran - curTicOfs, 0, maxCommands);
 				if (curState.ResendConsistencyFrom >= 0)
@@ -1686,44 +1640,36 @@ void NetUpdate(int tics)
 						curState.ResendConsistencyFrom = -1;
 				}
 
-				NetBuffer[size++] = sendCon;
+				NetWriter.Write<uint8_t>(sendCon);
 				if (sendCon > 0)
-				{
-					NetBuffer[size++] = (baseConsistency + curTicOfs) >> 24;
-					NetBuffer[size++] = (baseConsistency + curTicOfs) >> 16;
-					NetBuffer[size++] = (baseConsistency + curTicOfs) >> 8;
-					NetBuffer[size++] = baseConsistency + curTicOfs;
-				}
+					NetWriter.Write<int32_t>(baseConsistency + curTicOfs);
 
 				if (consoleplayer == Net_Arbitrator)
-					NetBuffer[size++] = client == Net_Arbitrator ? 0 : max<int>(curState.CurrentSequence + curState.StabilityBuffer - newestTic, 0);
+					NetWriter.Write<uint8_t>(client == Net_Arbitrator ? 0 : max<int>(curState.CurrentSequence + curState.StabilityBuffer - newestTic, 0));
 				else
-					NetBuffer[size++] = max<int>(StabilityBuffer, 0);
+					NetWriter.Write<uint8_t>(max<int>(StabilityBuffer, 0));
 
 				// Client commands.
 
-				TArrayView<uint8_t> cmd = TArrayView(&NetBuffer[size], static_cast<uint32_t>(MAX_MSGLEN - size));
 				for (int i = 0; i < playerCount; ++i)
 				{
-					WriteInt8(playerNums[i], cmd);
+					NetWriter.Write<uint8_t>(playerNums[i]);
 
 					auto& clientState = ClientStates[playerNums[i]];
 					// Measured latency from client to host.
 					if (consoleplayer == Net_Arbitrator)
-					{
-						WriteInt16(clientState.AverageLatency, cmd);
-					}
+						NetWriter.Write<uint16_t>(clientState.AverageLatency);
 
 					for (int r = 0; r < sendCon; ++r)
 					{
-						WriteInt8(r, cmd);
+						NetWriter.Write<uint8_t>(r);
 						const int tic = (baseConsistency + curTicOfs + r) % BACKUPTICS;
-						WriteInt16(clientState.LocalConsistency[tic], cmd);
+						NetWriter.Write<uint16_t>(clientState.LocalConsistency[tic]);
 					}
 
 					for (int t = 0; t < sendTics; ++t)
 					{
-						WriteInt8(t, cmd);
+						NetWriter.Write<uint8_t>(t);
 
 						int curTic = sequenceNum + curTicOfs + t, lastTic = curTic - 1;
 						if (playerNums[i] == consoleplayer)
@@ -1732,28 +1678,28 @@ void NetUpdate(int tics)
 							int realLastTic = (lastTic * TicDup) % LOCALCMDTICS;
 							// Write out the net events before the user commands so inputs can
 							// be used as a marker for when the given command ends.
-							auto& stream = NetEvents.Streams[curTic % BACKUPTICS];
-							WriteBytes(TArrayView(stream.Stream, static_cast<uint32_t>(stream.Used)), cmd);
+							auto stream = NetEvents.GetStream(curTic);
+							NetWriter.WriteBytes(stream->GetStream());
 
 							WriteUserCmdMessage(LocalCmds[realTic],
-								realLastTic >= 0 ? &LocalCmds[realLastTic] : nullptr, cmd);
+								realLastTic >= 0 ? &LocalCmds[realLastTic] : nullptr, NetWriter);
 						}
 						else
 						{
 							auto& netTic = clientState.Tics[curTic % BACKUPTICS];
-
-							auto data = netTic.Data.GetTArrayView();
-							WriteBytes(data, cmd);
+							NetWriter.WriteBytes(netTic.Data.GetStream());
 
 							WriteUserCmdMessage(netTic.Command,
-								lastTic >= 0 ? &clientState.Tics[lastTic % BACKUPTICS].Command : nullptr, cmd);
+								lastTic >= 0 ? &clientState.Tics[lastTic % BACKUPTICS].Command : nullptr, NetWriter);
 						}
 					}
 				}
 
-				HSendPacket(client, int(cmd.Data() - NetBuffer));
+				NetWriter.WriteReserved<uint8_t>("info", flags, true);
+				HSendPacket(client);
 				if (net_extratic && !isSelf)
-					HSendPacket(client, int(cmd.Data() - NetBuffer));
+					HSendPacket(client);
+				NetWriter.Restore(true);
 			}
 		}
 	}
@@ -1772,39 +1718,37 @@ void NetUpdate(int tics)
 // from the frontend should be put in these, all backend handling should be
 // done in the core files.
 
-size_t Net_SetEngineInfo(uint8_t*& stream)
+void Net_SetEngineInfo(ByteWriter& stream)
 {
-	stream[0] = VER_MAJOR % 256;
-	stream[1] = VER_MINOR % 256;
-	stream[2] = VER_REVISION % 256;
+	stream.Write<uint8_t>(VER_MAJOR % 256);
+	stream.Write<uint8_t>(VER_MINOR % 256);
+	stream.Write<uint8_t>(VER_REVISION % 256);
 
 	// Send over any loaded files to ensure their checksum is correct.
 	size_t numWads = 0u;
 	size_t bufferIndex = 7u;
+	stream.Reserve<uint32_t>("total");
 	for (int i = 0; i < fileSystem.GetNumWads(); ++i)
 	{
 		if (fileSystem.IsOptionalResource(i))
 			continue;
 
 		++numWads;
-		const FString crc = fileSystem.GetResourceHash(i);
-		memcpy(&stream[bufferIndex], crc.GetChars(), crc.Len() + 1u);
-		bufferIndex += crc.Len() + 1u;
+		stream.WriteString(fileSystem.GetResourceHash(i));
 	}
 
-	stream[3] = static_cast<uint8_t>((numWads >> 24) & 0xff);
-	stream[4] = static_cast<uint8_t>((numWads >> 16) & 0xff);
-	stream[5] = static_cast<uint8_t>((numWads >> 8) & 0xff);
-	stream[6] = static_cast<uint8_t>(numWads & 0xff);
-
-	return bufferIndex;
+	stream.WriteReserved<uint32_t>("total", numWads);
 }
 
-FVerificationError Net_VerifyEngine(uint8_t*& stream, size_t& offset)
+FVerificationError Net_VerifyEngine(ByteReader& stream)
 {
 	FVerificationError error = {};
 
-	TArray<FString> crcs = {};
+	const auto major = stream.Read<uint8_t>();
+	const auto minor = stream.Read<uint8_t>();
+	const auto rev = stream.Read<uint8_t>();
+
+	TArray<std::string> crcs = {};
 	TArray<FString> names = {};
 	for (int i = 0; i < fileSystem.GetNumWads(); ++i)
 	{
@@ -1815,7 +1759,7 @@ FVerificationError Net_VerifyEngine(uint8_t*& stream, size_t& offset)
 		}
 	}
 
-	const size_t numWads = (stream[3] << 24) | (stream[4] << 16) | (stream[5] << 8) | stream[6];
+	const size_t numWads = stream.Read<uint32_t>();
 	if (numWads < crcs.Size())
 		error.Error = FVerificationError::VE_FILE_MISSING;
 	else if (numWads > crcs.Size())
@@ -1825,11 +1769,10 @@ FVerificationError Net_VerifyEngine(uint8_t*& stream, size_t& offset)
 	for (size_t i = 0u; i < crcs.Size(); ++i)
 		unverified.Push(i);
 
-	offset = 7u;
 	for (size_t i = 0u; i < numWads; ++i)
 	{
-		const FString netCrc = (const char*)&stream[offset];
-		offset += netCrc.Len() + 1u;
+		std::string netCrc = {};
+		stream.ReadString(netCrc);
 		if (error.Error == FVerificationError::VE_FILE_UNKNOWN)
 		{
 			if (crcs.Find(netCrc) >= crcs.Size())
@@ -1867,22 +1810,23 @@ FVerificationError Net_VerifyEngine(uint8_t*& stream, size_t& offset)
 	}
 	else if (error.Error == FVerificationError::VE_FILE_ORDER)
 	{
-		error.ExpectedOrder = crcs;
+		for (auto& crc : crcs)
+			error.ExpectedOrder.Push(crc.c_str());
 		// Remove the core and iwad files.
 		error.ExpectedOrder.Delete(0);
 		error.ExpectedOrder.Delete(0);
 	}
 
 	// Intentionally do this last to avoid messing with the above loop.
-	if (stream[0] != (VER_MAJOR % 256) || stream[1] != (VER_MINOR % 256) || stream[2] != (VER_REVISION % 256))
+	if (major != (VER_MAJOR % 256) || minor != (VER_MINOR % 256) || rev != (VER_REVISION % 256))
 	{
 		error.Error = FVerificationError::VE_ENGINE;
 		error.Major = VER_MAJOR % 256;
 		error.Minor = VER_MINOR % 256;
 		error.Revision = VER_REVISION % 256;
-		error.NetMajor = stream[0];
-		error.NetMinor = stream[1];
-		error.NetRevision = stream[2];
+		error.NetMajor = major;
+		error.NetMinor = minor;
+		error.NetRevision = rev;
 	}
 
 	return error;
@@ -1898,51 +1842,53 @@ const char* Net_GetClientName(int client, unsigned int charLimit = 0u)
 	return players[client].userinfo.GetName(charLimit);
 }
 
-void Net_SetUserInfo(int client, TArrayView<uint8_t>& stream)
+void Net_SetUserInfo(int client, ByteWriter& stream)
 {
 	auto str = D_GetUserInfoStrings(client, true);
-	WriteFString(str, stream);
+	WriteString(stream, str);
 }
 
-void Net_ReadUserInfo(int client, TArrayView<uint8_t>& stream)
+void Net_ReadUserInfo(int client, ByteReader& stream)
 {
-	D_ReadUserInfoStrings(client, stream, false);
+	D_ReadUserInfoStrings(client, ReadString(stream), false);
 }
 
-void Net_SetGameInfo(TArrayView<uint8_t>& stream)
+void Net_SetGameInfo(ByteWriter& stream)
 {
-	WriteFString(startmap, stream);
-	WriteInt32(rngseed, stream);
+	stream.WriteString(startmap.GetChars());
+	stream.Write<uint32_t>(rngseed);
 	C_WriteCVars(stream, CVAR_SERVERINFO, true);
 
 	auto load = Args->CheckValue(FArg_loadgame);
 	if (load != nullptr)
 	{
-		WriteInt8(1, stream);
-		WriteString(load, stream);
+		stream.Write<uint8_t>(true);
+		stream.WriteString(load);
 	}
 	else
 	{
-		WriteInt8(0, stream);
+		stream.Write<uint8_t>(false);
 	}
 }
 
 
-void Net_ReadGameInfo(TArrayView<uint8_t>& stream)
+void Net_ReadGameInfo(ByteReader& stream)
 {
-	startmap = ReadStringConst(stream);
-	rngseed = ReadInt32(stream);
-	C_ReadCVars(stream);
+	std::string str = {};
+	stream.ReadString(str);
+	startmap = str;
+	stream.Read<uint32_t>(rngseed);
+	C_ReadCVars(ReadString(stream));
 
-	if (ReadInt8(stream))
+	if (stream.Read<uint8_t>())
 	{
-		auto load = ReadString(stream);
+		stream.ReadString(str);
 		// Don't override the existing argument in case they need to use
 		// a custom savefile name.
 		if (!Args->CheckParm(FArg_loadgame))
 		{
 			Args->AppendArg(FArg_loadgame);
-			Args->AppendRawArg(load);
+			Args->AppendRawArg(str);
 		}
 	}
 
@@ -1982,7 +1928,8 @@ void D_QuitNetGame()
 		return;
 
 	// Send a bunch of packets for stability.
-	NetBuffer[0] = NCMD_DISCONNECT;
+	NetWriter.Reset();
+	NetWriter.Write<ENetPacketType>(NCMD_DISCONNECT);
 	if (consoleplayer == Net_Arbitrator)
 	{
 		// This currently doesn't really do anything, but it's being split off into its
@@ -1998,13 +1945,13 @@ void D_QuitNetGame()
 			}
 		}
 
-		NetBuffer[1] = nextHost;
+		NetWriter.Write<uint8_t>(nextHost);
 		for (int i = 0; i < 4; ++i)
 		{
 			for (auto client : NetworkClients)
 			{
 				if (client != Net_Arbitrator)
-					HSendPacket(client, 2);
+					HSendPacket(client);
 			}
 
 			I_WaitVBL(1);
@@ -2015,7 +1962,7 @@ void D_QuitNetGame()
 		for (int i = 0; i < 4; ++i)
 		{
 			// Only the host should know about this information.
-			HSendPacket(Net_Arbitrator, 1);
+			HSendPacket(Net_Arbitrator);
 			I_WaitVBL(1);
 		}
 	}
@@ -2406,63 +2353,9 @@ void Net_WriteString(const char *it)
 	NetEvents << it;
 }
 
-void Net_WriteBytes(const uint8_t *block, int len)
+void Net_WriteBytes(std::span<const uint8_t> bytes)
 {
-	while (len--)
-		NetEvents << *block++;
-}
-
-//==========================================================================
-//
-// Dynamic buffer interface
-//
-//==========================================================================
-
-FDynamicBuffer::FDynamicBuffer()
-{
-	m_Data = nullptr;
-	m_Len = m_BufferLen = 0;
-}
-
-FDynamicBuffer::~FDynamicBuffer()
-{
-	if (m_Data != nullptr)
-	{
-		M_Free(m_Data);
-		m_Data = nullptr;
-	}
-	m_Len = m_BufferLen = 0;
-}
-
-void FDynamicBuffer::SetData(const uint8_t *data, int len)
-{
-	if (len > m_BufferLen)
-	{
-		m_BufferLen = (len + 255) & ~255;
-		m_Data = (uint8_t *)M_Realloc(m_Data, m_BufferLen);
-	}
-
-	if (data != nullptr)
-	{
-		m_Len = len;
-		memcpy(m_Data, data, len);
-	}
-	else
-	{
-		m_Len = 0;
-	}
-}
-
-uint8_t *FDynamicBuffer::GetData(int *len)
-{
-	if (len != nullptr)
-		*len = m_Len;
-	return m_Len ? m_Data : nullptr;
-}
-
-TArrayView<uint8_t> FDynamicBuffer::GetTArrayView()
-{
-	return TArrayView(m_Data, m_Len);
+	NetEvents.WriteBytes(bytes);
 }
 
 static int RemoveClass(FLevelLocals *Level, const PClass *cls)
@@ -2590,27 +2483,25 @@ static void UseFlechette(int player)
 // [RH] Execute a special "ticcmd". The type byte should
 //		have already been read, and the stream is positioned
 //		at the beginning of the command's actual data.
-void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
+void Net_DoCommand(int cmd, ByteReader& stream, int player)
 {
 	int8_t pos = 0;
-	const char* s = nullptr;
-	int i = 0;
-
 	switch (cmd)
 	{
 	case DEM_SAY:
 		{
-			const char *name = players[player].userinfo.GetName();
-			uint8_t who = ReadInt8(stream);
+			uint8_t flags = ReadInt8(stream);
+			FString msg = ReadString(stream);
 
-			s = ReadStringConst(stream);
 			// If chat is disabled, there's nothing else to do here since the stream has been advanced.
 			if (cl_showchat == CHAT_DISABLED || (MutedClients & ((uint64_t)1u << player)))
 				break;
 
+			const char *name = players[player].userinfo.GetName();
+
 			constexpr int MSG_TEAM = 1;
 			constexpr int MSG_BOLD = 2;
-			if (!(who & MSG_TEAM))
+			if (!(flags & MSG_TEAM))
 			{
 				if (cl_showchat < CHAT_GLOBAL)
 					break;
@@ -2618,10 +2509,10 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 				// Said to everyone
 				if (deathmatch && teamplay)
 					Printf(PRINT_CHAT, "(All) ");
-				if ((who & MSG_BOLD) && !cl_noboldchat)
-					Printf(PRINT_CHAT, TEXTCOLOR_BOLD "* %s [%d]" TEXTCOLOR_BOLD "%s" TEXTCOLOR_BOLD "\n", name, player, s);
+				if ((flags & MSG_BOLD) && !cl_noboldchat)
+					Printf(PRINT_CHAT, TEXTCOLOR_BOLD "* %s [%d]" TEXTCOLOR_BOLD "%s" TEXTCOLOR_BOLD "\n", name, player, msg.GetChars());
 				else
-					Printf(PRINT_CHAT, "%s [%d]" TEXTCOLOR_CHAT ": %s" TEXTCOLOR_CHAT "\n", name, player, s);
+					Printf(PRINT_CHAT, "%s [%d]" TEXTCOLOR_CHAT ": %s" TEXTCOLOR_CHAT "\n", name, player, msg.GetChars());
 
 				if (!cl_nochatsound)
 					S_Sound(CHAN_VOICE, CHANF_UI, gameinfo.chatSound, 1.0f, ATTN_NONE);
@@ -2634,10 +2525,10 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 				// Said only to members of the player's team
 				if (deathmatch && teamplay)
 					Printf(PRINT_TEAMCHAT, "(Team) ");
-				if ((who & MSG_BOLD) && !cl_noboldchat)
-					Printf(PRINT_TEAMCHAT, TEXTCOLOR_BOLD "* %s [%d]" TEXTCOLOR_BOLD "%s" TEXTCOLOR_BOLD "\n", name, player, s);
+				if ((flags & MSG_BOLD) && !cl_noboldchat)
+					Printf(PRINT_TEAMCHAT, TEXTCOLOR_BOLD "* %s [%d]" TEXTCOLOR_BOLD "%s" TEXTCOLOR_BOLD "\n", name, player, msg.GetChars());
 				else
-					Printf(PRINT_TEAMCHAT, "%s [%d]" TEXTCOLOR_TEAMCHAT ": %s" TEXTCOLOR_TEAMCHAT "\n", name, player, s);
+					Printf(PRINT_TEAMCHAT, "%s [%d]" TEXTCOLOR_TEAMCHAT ": %s" TEXTCOLOR_TEAMCHAT "\n", name, player, msg.GetChars());
 
 				if (!cl_nochatsound)
 					S_Sound(CHAN_VOICE, CHANF_UI, gameinfo.chatSound, 1.0f, ATTN_NONE);
@@ -2646,19 +2537,31 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 		break;
 
 	case DEM_MUSICCHANGE:
-		S_ChangeMusic(ReadStringConst(stream));
+		{
+			FString song = ReadString(stream);
+			S_ChangeMusic(song.GetChars());
+		}
 		break;
 
 	case DEM_PRINT:
-		Printf("%s", ReadStringConst(stream));
+		{
+			FString msg = ReadString(stream);
+			Printf("%s", msg.GetChars());
+		}
 		break;
 
 	case DEM_CENTERPRINT:
-		C_MidPrint(nullptr, ReadStringConst(stream));
+		{
+			FString msg = ReadString(stream);
+			C_MidPrint(nullptr, msg.GetChars());
+		}
 		break;
 
 	case DEM_UINFCHANGED:
-		D_ReadUserInfoStrings(player, stream, true);
+		{
+			FString info = ReadString(stream);
+			D_ReadUserInfoStrings(player, info, true);
+		}
 		break;
 
 	case DEM_SINFCHANGED:
@@ -2670,50 +2573,65 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 		break;
 
 	case DEM_GIVECHEAT:
-		s = ReadStringConst(stream);
-		cht_Give(&players[player], s, ReadInt32(stream));
-		if (player != consoleplayer)
 		{
-			FString message = GStrings.GetString("TXT_X_CHEATS");
-			message.Substitute("%s", players[player].userinfo.GetName());
-			Printf("%s: give %s\n", message.GetChars(), s);
+			FString itemCls = ReadString(stream);
+			int32_t amount = ReadInt32(stream);
+
+			cht_Give(&players[player], itemCls.GetChars(), amount);
+			if (player != consoleplayer)
+			{
+				FString message = GStrings.GetString("TXT_X_CHEATS");
+				message.Substitute("%s", players[player].userinfo.GetName());
+				Printf("%s: give %s\n", message.GetChars(), itemCls.GetChars());
+			}
 		}
 		break;
 
 	case DEM_TAKECHEAT:
-		s = ReadStringConst(stream);
-		cht_Take(&players[player], s, ReadInt32(stream));
+		{
+			FString itemCls = ReadString(stream);
+			int32_t amount = ReadInt32(stream);
+			cht_Take(&players[player], itemCls.GetChars(), amount);
+		}
 		break;
 
 	case DEM_SETINV:
-		s = ReadStringConst(stream);
-		i = ReadInt32(stream);
-		cht_SetInv(&players[player], s, i, !!ReadInt8(stream));
+		{
+			FString itemCls = ReadString(stream);
+			int32_t amount = ReadInt32(stream);
+			uint8_t beyondMax = ReadInt8(stream);
+			cht_SetInv(&players[player], itemCls.GetChars(), amount, beyondMax);
+		}
 		break;
 
 	case DEM_WARPCHEAT:
 		{
-			int x = ReadInt16(stream);
-			int y = ReadInt16(stream);
-			int z = ReadInt16(stream);
+			int16_t x = ReadInt16(stream);
+			int16_t y = ReadInt16(stream);
+			int16_t z = ReadInt16(stream);
 			P_TeleportMove(players[player].mo, DVector3(x, y, z), true);
 		}
 		break;
 
 	case DEM_GENERICCHEAT:
-		cht_DoCheat(&players[player], ReadInt8(stream));
+		{
+			uint8_t cheat = ReadInt8(stream);
+			cht_DoCheat(&players[player], cheat);
+		}
 		break;
 
 	case DEM_CHANGEMAP2:
 		pos = ReadInt8(stream);
 		[[fallthrough]];
 	case DEM_CHANGEMAP:
-		// Change to another map without disconnecting other players
-		s = ReadStringConst(stream);
-		// Using LEVEL_NOINTERMISSION tends to throw the game out of sync.
-		// That was a long time ago. Maybe it works now?
-		primaryLevel->flags |= LEVEL_CHANGEMAPCHEAT;
-		primaryLevel->ChangeLevel(s, max<int>(pos, 0), pos < 0 ? (CHANGELEVEL_RESETHEALTH | CHANGELEVEL_RESETINVENTORY) : 0);
+		{
+			// Change to another map without disconnecting other players
+			FString mapName = ReadString(stream);
+			// Using LEVEL_NOINTERMISSION tends to throw the game out of sync.
+			// That was a long time ago. Maybe it works now?
+			primaryLevel->flags |= LEVEL_CHANGEMAPCHEAT;
+			primaryLevel->ChangeLevel(mapName.GetChars(), max<int>(pos, 0), pos < 0 ? (CHANGELEVEL_RESETHEALTH | CHANGELEVEL_RESETINVENTORY) : 0);
+		}
 		break;
 
 	case DEM_SUICIDE:
@@ -2726,7 +2644,7 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 
 	case DEM_KILLBOTS:
 		primaryLevel->BotInfo.RemoveAllBots(primaryLevel, true);
-		Printf ("Removed all bots\n");
+		Printf("Removed all bots\n");
 		break;
 
 	case DEM_CENTERVIEW:
@@ -2755,8 +2673,8 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 	case DEM_INVUSE:
 	case DEM_INVDROP:
 		{
-			uint32_t which = ReadInt32(stream);
-			int amt = -1;
+			uint32_t itemID = ReadInt32(stream);
+			int32_t amt = -1;
 			if (cmd == DEM_INVDROP)
 				amt = ReadInt32(stream);
 
@@ -2764,7 +2682,7 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 				&& players[player].playerstate != PST_DEAD)
 			{
 				auto item = players[player].mo->Inventory;
-				while (item != nullptr && item->InventoryID != which)
+				while (item != nullptr && item->InventoryID != itemID)
 					item = item->Inventory;
 
 				if (item != nullptr)
@@ -2786,25 +2704,26 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 	case DEM_SUMMONFRIEND2:
 	case DEM_SUMMONFOE2:
 		{
-			int angle = 0;
+			int32_t angle = 0;
 			int16_t tid = 0;
-			uint8_t special = 0;
-			int args[5];
+			uint8_t special = 0u;
+			int32_t args[5] = {};
 
-			s = ReadStringConst(stream);
+			FString clsName = ReadString(stream);
 			if (cmd >= DEM_SUMMON2 && cmd <= DEM_SUMMONFOE2)
 			{
 				angle = ReadInt16(stream);
 				tid = ReadInt16(stream);
 				special = ReadInt8(stream);
-				for (i = 0; i < 5; i++) args[i] = ReadInt32(stream);
+				for (size_t i = 0u; i < 5u; ++i)
+					args[i] = ReadInt32(stream);
 			}
 
 			AActor* source = players[player].mo;
-			if (source != NULL)
+			if (source != nullptr)
 			{
-				PClassActor* typeinfo = PClass::FindActor(s);
-				if (typeinfo != NULL)
+				PClassActor* typeinfo = PClass::FindActor(clsName);
+				if (typeinfo != nullptr)
 				{
 					if (GetDefaultByType(typeinfo)->flags & MF_MISSILE)
 					{
@@ -2816,7 +2735,7 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 						DVector3 spawnpos = source->Vec3Angle(def->radius * 2 + source->radius, source->Angles.Yaw, 8.);
 
 						AActor* spawned = Spawn(primaryLevel, typeinfo, spawnpos, ALLOW_REPLACE);
-						if (spawned != NULL)
+						if (spawned != nullptr)
 						{
 							spawned->SpawnFlags |= MTF_CONSOLETHING;
 							if (cmd == DEM_SUMMONFRIEND || cmd == DEM_SUMMONFRIEND2 || cmd == DEM_SUMMONMBF)
@@ -2843,7 +2762,7 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 							{
 								spawned->Angles.Yaw = source->Angles.Yaw - DAngle::fromDeg(angle);
 								spawned->special = special;
-								for (i = 0; i < 5; i++) {
+								for (size_t i = 0u; i < 5u; ++i) {
 									spawned->args[i] = args[i];
 								}
 								if (tid) spawned->SetTID(tid);
@@ -2853,7 +2772,7 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 				}
 				else
 				{ // not an actor, must be a visualthinker
-					PClass* typeinfo = PClass::FindClass(s);
+					PClass* typeinfo = PClass::FindClass(clsName);
 					if (typeinfo && typeinfo->IsDescendantOf("VisualThinker"))
 					{
 						DVector3 spawnpos = source->Vec3Angle(source->radius * 4, source->Angles.Yaw, 8.);
@@ -2870,13 +2789,17 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 		break;
 
 	case DEM_SPRAY:
-		s = ReadStringConst(stream);
-		SprayDecal(players[player].mo, s);
+		{
+			FString decal = ReadString(stream);
+			SprayDecal(players[player].mo, decal.GetChars());
+		}
 		break;
 
 	case DEM_MDK:
-		s = ReadStringConst(stream);
-		cht_DoMDK(&players[player], s);
+		{
+			FString modType = ReadString(stream);
+			cht_DoMDK(&players[player], modType.GetChars());
+		}
 		break;
 
 	case DEM_PAUSE:
@@ -2896,19 +2819,23 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 		break;
 
 	case DEM_SAVEGAME:
-		if (gamestate == GS_LEVEL)
 		{
-			savegamefile = ReadStringConst(stream);
-			savedescription = ReadStringConst(stream);
-			if (player != consoleplayer)
+			FString file = ReadString(stream);
+			FString desc = ReadString(stream);
+			if (gamestate == GS_LEVEL)
 			{
-				// Paths sent over the network will be valid for the system that sent
-				// the save command. For other systems, the path needs to be changed.
-				FString basename = ExtractFileBase(savegamefile.GetChars(), true);
-				savegamefile = G_BuildSaveName(basename.GetChars());
+				savegamefile = file;
+				savedescription = desc;
+				if (player != consoleplayer)
+				{
+					// Paths sent over the network will be valid for the system that sent
+					// the save command. For other systems, the path needs to be changed.
+					FString basename = ExtractFileBase(savegamefile.GetChars(), true);
+					savegamefile = G_BuildSaveName(basename.GetChars());
+				}
+				gameaction = ga_savegame;
 			}
 		}
-		gameaction = ga_savegame;
 		break;
 
 	case DEM_CHECKAUTOSAVE:
@@ -2942,41 +2869,44 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 		break;
 
 	case DEM_MYFOV:
-		players[player].DesiredFOV = ReadFloat(stream);
+		{
+			float newfov = ReadFloat(stream);
+			players[player].DesiredFOV = newfov;
+		}
 		break;
 
 	case DEM_RUNSCRIPT:
 	case DEM_RUNSCRIPT2:
 		{
-			int snum = ReadInt16(stream);
-			int argn = ReadInt8(stream);
+			int16_t snum = ReadInt16(stream);
+			uint8_t argn = ReadInt8(stream);
 			RunScript(stream, players[player].mo, snum, argn, (cmd == DEM_RUNSCRIPT2) ? ACS_ALWAYS : 0);
 		}
 		break;
 
 	case DEM_RUNNAMEDSCRIPT:
 		{
-			s = ReadStringConst(stream);
-			int argn = ReadInt8(stream);
-			RunScript(stream, players[player].mo, -FName(s).GetIndex(), argn & 127, (argn & 128) ? ACS_ALWAYS : 0);
+			FString scriptName = ReadString(stream);
+			uint8_t argn = ReadInt8(stream);
+			RunScript(stream, players[player].mo, -FName(scriptName).GetIndex(), argn & 127, (argn & 128) ? ACS_ALWAYS : 0);
 		}
 		break;
 
 	case DEM_RUNSPECIAL:
 		{
-			int snum = ReadInt16(stream);
-			int argn = ReadInt8(stream);
-			int arg[5] = {};
+			int16_t snum = ReadInt16(stream);
+			uint8_t argn = ReadInt8(stream);
 
-			for (i = 0; i < argn; ++i)
+			int32_t args[5] = {};
+			for (size_t i = 0u; i < argn; ++i)
 			{
-				int argval = ReadInt32(stream);
-				if ((unsigned)i < countof(arg))
-					arg[i] = argval;
+				int32_t arg = ReadInt32(stream);
+				if (i < countof(args))
+					args[i] = arg;
 			}
 
 			if (!CheckCheatmode(player == consoleplayer))
-				P_ExecuteSpecial(primaryLevel, snum, nullptr, players[player].mo, false, arg[0], arg[1], arg[2], arg[3], arg[4]);
+				P_ExecuteSpecial(primaryLevel, snum, nullptr, players[player].mo, false, args[0], args[1], args[2], args[3], args[4]);
 		}
 		break;
 
@@ -2991,8 +2921,8 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 
 	case DEM_MORPHEX:
 		{
-			s = ReadStringConst(stream);
-			FString msg = cht_Morph(players + player, PClass::FindActor(s), false);
+			FString clsName = ReadString(stream);
+			FString msg = cht_Morph(players + player, PClass::FindActor(clsName), false);
 			if (player == consoleplayer)
 				Printf("%s\n", msg[0] != '\0' ? msg.GetChars() : "Morph failed.");
 		}
@@ -3022,10 +2952,10 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 
 	case DEM_KILLCLASSCHEAT:
 		{
-			s = ReadStringConst(stream);
-			int killcount = 0;
-			PClassActor *cls = PClass::FindActor(s);
+			FString clsName = ReadString(stream);
 
+			int killcount = 0;
+			PClassActor *cls = PClass::FindActor(clsName);
 			if (cls != nullptr)
 			{
 				killcount = primaryLevel->Massacre(false, cls->TypeName);
@@ -3033,20 +2963,21 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 				if (cls != cls_rep)
 					killcount += primaryLevel->Massacre(false, cls_rep->TypeName);
 
-				Printf("Killed %d monsters of type %s.\n", killcount, s);
+				Printf("Killed %d monsters of type %s.\n", killcount, clsName.GetChars());
 			}
 			else
 			{
-				Printf("%s is not an actor class.\n", s);
+				Printf("%s is not an actor class.\n", clsName.GetChars());
 			}
 		}
 		break;
 
 	case DEM_REMOVE:
 		{
-			s = ReadStringConst(stream);
+			FString clsName = ReadString(stream);
+
 			int removecount = 0;
-			PClassActor *cls = PClass::FindActor(s);
+			PClassActor *cls = PClass::FindActor(clsName);
 			if (cls != nullptr && cls->IsDescendantOf(RUNTIME_CLASS(AActor)))
 			{
 				removecount = RemoveClass(primaryLevel, cls);
@@ -3054,11 +2985,11 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 				if (cls != cls_rep)
 					removecount += RemoveClass(primaryLevel, cls_rep);
 
-				Printf("Removed %d actors of type %s.\n", removecount, s);
+				Printf("Removed %d actors of type %s.\n", removecount, clsName.GetChars());
 			}
 			else
 			{
-				Printf("%s is not an actor class.\n", s);
+				Printf("%s is not an actor class.\n", clsName.GetChars());
 			}
 		}
 		break;
@@ -3072,16 +3003,16 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 	case DEM_SETSLOT:
 	case DEM_SETSLOTPNUM:
 		{
-			int pnum = player;
+			uint8_t pnum = player;
 			if (cmd == DEM_SETSLOTPNUM)
 				pnum = ReadInt8(stream);
+			uint8_t slot = ReadInt8(stream);
+			uint8_t count = ReadInt8(stream);
 
-			unsigned int slot = ReadInt8(stream);
-			int count = ReadInt8(stream);
 			if (slot < NUM_WEAPON_SLOTS)
 				players[pnum].weapons.ClearSlot(slot);
 
-			for (i = 0; i < count; ++i)
+			for (size_t i = 0u; i < count; ++i)
 			{
 				PClassActor *wpn = Net_ReadWeapon(stream);
 				players[pnum].weapons.AddSlot(slot, wpn, pnum == consoleplayer);
@@ -3091,7 +3022,7 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 
 	case DEM_ADDSLOT:
 		{
-			int slot = ReadInt8(stream);
+			uint8_t slot = ReadInt8(stream);
 			PClassActor *wpn = Net_ReadWeapon(stream);
 			players[player].weapons.AddSlot(slot, wpn, player == consoleplayer);
 		}
@@ -3099,15 +3030,19 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 
 	case DEM_ADDSLOTDEFAULT:
 		{
-			int slot = ReadInt8(stream);
+			uint8_t slot = ReadInt8(stream);
 			PClassActor *wpn = Net_ReadWeapon(stream);
 			players[player].weapons.AddSlotDefault(slot, wpn, player == consoleplayer);
 		}
 		break;
 
 	case DEM_SETPITCHLIMIT:
-		players[player].MinPitch = DAngle::fromDeg(-ReadInt8(stream));		// up
-		players[player].MaxPitch = DAngle::fromDeg(ReadInt8(stream));		// down
+		{
+			uint8_t minPitch = ReadInt8(stream);
+			uint8_t maxPitch = ReadInt8(stream);
+			players[player].MinPitch = DAngle::fromDeg(-minPitch);		// up
+			players[player].MaxPitch = DAngle::fromDeg(maxPitch);		// down
+		}
 		break;
 
 	case DEM_REVERTCAMERA:
@@ -3121,13 +3056,13 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 
 	case DEM_NETEVENT:
 		{
-			s = ReadStringConst(stream);
-			int argn = ReadInt8(stream);
-			int arg[3] = { 0, 0, 0 };
-			for (int i = 0; i < 3; i++)
+			FString name = ReadString(stream);
+			uint8_t unused = ReadInt8(stream);
+			int32_t arg[3] = {};
+			for (size_t i = 0u; i < 3u; ++i)
 				arg[i] = ReadInt32(stream);
 			bool manual = !!ReadInt8(stream);
-			primaryLevel->localEventManager->Console(player, s, arg[0], arg[1], arg[2], manual, false);
+			primaryLevel->localEventManager->Console(player, name, arg[0], arg[1], arg[2], manual, false);
 		}
 		break;
 
@@ -3141,14 +3076,15 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 
 	case DEM_ZSC_CMD:
 		{
-			FName cmd = ReadStringConst(stream);
-			unsigned int size = ReadInt16(stream);
+			FString cmd = ReadString(stream);
+			uint16_t size = ReadInt16(stream);
 
+			// TODO: Should probably be swapped to a ByteReader
 			TArray<uint8_t> buffer;
 			if (size)
 			{
 				buffer.Grow(size);
-				for (unsigned int i = 0u; i < size; ++i)
+				for (size_t i = 0u; i < size; ++i)
 					buffer.Push(ReadInt8(stream));
 			}
 
@@ -3158,12 +3094,15 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 		break;
 
 	case DEM_CHANGESKILL:
-		NextSkill = ReadInt32(stream);
+		{
+			int32_t skill = ReadInt32(stream);
+			NextSkill = skill;
+		}
 		break;
 
 	case DEM_KICK:
 		{
-			const int pNum = ReadInt8(stream);
+			const uint8_t pNum = ReadInt8(stream);
 			if (pNum == consoleplayer)
 			{
 				I_Error("You have been kicked from the game");
@@ -3177,7 +3116,10 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 		break;
 
 	case DEM_WEAPSELECT:
-		SelectWeapon(player, ReadInt8(stream));
+		{
+			uint8_t slot = ReadInt8(stream);
+			SelectWeapon(player, slot);
+		}
 		break;
 
 	case DEM_USEFLECHETTE:
@@ -3191,7 +3133,7 @@ void Net_DoCommand(int cmd, TArrayView<uint8_t>& stream, int player)
 }
 
 // Used by DEM_RUNSCRIPT, DEM_RUNSCRIPT2, and DEM_RUNNAMEDSCRIPT
-static void RunScript(TArrayView<uint8_t>& stream, AActor *pawn, int snum, int argn, int always)
+static void RunScript(ByteReader& stream, AActor *pawn, int snum, int argn, int always)
 {
 	// Scripts can be invoked without a level loaded, e.g. via puke(name) CCMD in fullscreen console
 	if (pawn == nullptr)
@@ -3200,7 +3142,7 @@ static void RunScript(TArrayView<uint8_t>& stream, AActor *pawn, int snum, int a
 	int arg[4] = {};
 	for (int i = 0; i < argn; ++i)
 	{
-		int argval = ReadInt32(stream);
+		int32_t argval = ReadInt32(stream);
 		if ((unsigned)i < countof(arg))
 			arg[i] = argval;
 	}
@@ -3208,161 +3150,219 @@ static void RunScript(TArrayView<uint8_t>& stream, AActor *pawn, int snum, int a
 	P_StartScript(pawn->Level, pawn, nullptr, snum, primaryLevel->MapName.GetChars(), arg, min<int>(countof(arg), argn), ACS_NET | always);
 }
 
+static void SkipScript(ByteReader& stream)
+{
+	SkipInt32(stream, ReadInt8(stream));
+}
+
 // TODO: This really needs to be replaced with some kind of packet system that can simply read through packets and opt
 // not to execute them. Right now this is making setting up net commands a nightmare.
 // Reads through the network stream but doesn't actually execute any command. Used for getting the size of a stream.
-// The skip amount is the number of bytes the command possesses. This should mirror the bytes in Net_DoCommand().
-void Net_SkipCommand(int cmd, TArrayView<uint8_t>& stream)
+// This should mirror the arguments in Net_DoCommand().
+void Net_SkipCommand(int cmd, ByteReader& stream)
 {
-	size_t skip = 0;
 	switch (cmd)
 	{
-		case DEM_SAY:
-			skip = strlen((char *)(stream.Data() + 1)) + 2;
-			break;
+	case DEM_SAY:
+		SkipInt8(stream);
+		SkipString(stream);
+		break;
 
-		case DEM_ADDBOT:
-			skip = strlen((char *)(stream.Data() + 1)) + 6;
-			break;
+	case DEM_MUSICCHANGE:
+		SkipString(stream);
+		break;
 
-		case DEM_GIVECHEAT:
-		case DEM_TAKECHEAT:
-			skip = strlen((char *)(stream.Data())) + 5;
-			break;
+	case DEM_PRINT:
+		SkipString(stream);
+		break;
 
-		case DEM_SETINV:
-			skip = strlen((char *)(stream.Data())) + 6;
-			break;
+	case DEM_CENTERPRINT:
+		SkipString(stream);
+		break;
 
-		case DEM_NETEVENT:
-			skip = strlen((char *)(stream.Data())) + 15;
-			break;
+	case DEM_UINFCHANGED:
+		SkipString(stream);
+		break;
 
-		case DEM_ZSC_CMD:
-			skip = strlen((char*)(stream.Data())) + 1;
-			skip += (stream[skip] << 8) | ((stream[skip + 1]) + 2);
-			break;
+	case DEM_SINFCHANGED:
+		D_SkipServerInfoChange(stream);
+		break;
 
-		case DEM_SUMMON2:
-		case DEM_SUMMONFRIEND2:
-		case DEM_SUMMONFOE2:
-			skip = strlen((char *)(stream.Data())) + 26;
-			break;
-		case DEM_CHANGEMAP2:
-			skip = strlen((char *)(stream.Data() + 1)) + 2;
-			break;
-		case DEM_MUSICCHANGE:
-		case DEM_PRINT:
-		case DEM_CENTERPRINT:
-		case DEM_UINFCHANGED:
-		case DEM_CHANGEMAP:
-		case DEM_SUMMON:
-		case DEM_SUMMONFRIEND:
-		case DEM_SUMMONFOE:
-		case DEM_SUMMONMBF:
-		case DEM_REMOVE:
-		case DEM_SPRAY:
-		case DEM_MORPHEX:
-		case DEM_KILLCLASSCHEAT:
-		case DEM_MDK:
-			skip = strlen((char *)(stream.Data())) + 1;
-			break;
+	case DEM_SINFCHANGEDXOR:
+		D_SkipServerInfoChange(stream);
+		break;
 
-		case DEM_WARPCHEAT:
-			skip = 6;
-			break;
+	case DEM_GIVECHEAT:
+		SkipString(stream);
+		SkipInt32(stream);
+		break;
 
-		case DEM_INVUSE:
-		case DEM_FOV:
-		case DEM_MYFOV:
-		case DEM_CHANGESKILL:
-			skip = 4;
-			break;
+	case DEM_TAKECHEAT:
+		SkipString(stream);
+		SkipInt32(stream);
+		break;
 
-		case DEM_INVDROP:
-			skip = 8;
-			break;
+	case DEM_SETINV:
+		SkipString(stream);
+		SkipInt32(stream);
+		SkipInt8(stream);
+		break;
 
-		case DEM_GENERICCHEAT:
-		case DEM_DROPPLAYER:
-		case DEM_ADDCONTROLLER:
-		case DEM_DELCONTROLLER:
-		case DEM_KICK:
-		case DEM_WEAPSELECT:
-			skip = 1;
-			break;
+	case DEM_WARPCHEAT:
+		SkipInt16(stream, 3u);
+		break;
 
-		case DEM_SAVEGAME:
-			skip = strlen((char *)(stream.Data())) + 1;
-			skip += strlen((char *)(stream.Data()) + skip) + 1;
-			break;
+	case DEM_GENERICCHEAT:
+		SkipInt8(stream);
+		break;
 
-		case DEM_SINFCHANGEDXOR:
-		case DEM_SINFCHANGED:
-			{
-				uint8_t t = stream[0];
-				skip = 1 + (t & 63);
-				if (cmd == DEM_SINFCHANGED)
-				{
-					switch (t >> 6)
-					{
-					case CVAR_Bool:
-						skip += 1;
-						break;
-					case CVAR_Int:
-					case CVAR_Float:
-						skip += 4;
-						break;
-					case CVAR_String:
-						skip += strlen((char*)(stream.Data() + skip)) + 1;
-						break;
-					}
-				}
-				else
-				{
-					skip += 1;
-				}
-			}
-			break;
+	case DEM_CHANGEMAP2:
+		SkipInt8(stream);
+		[[fallthrough]];
+	case DEM_CHANGEMAP:
+		SkipString(stream);
+		break;
 
-		case DEM_RUNSCRIPT:
-		case DEM_RUNSCRIPT2:
-			skip = 3 + *(stream.Data() + 2) * 4;
-			break;
+	case DEM_ADDBOT:
+		primaryLevel->BotInfo.SkipAddBot(stream);
+		break;
 
-		case DEM_RUNNAMEDSCRIPT:
-			skip = strlen((char *)(stream.Data())) + 2;
-			skip += ((*(stream.Data() + skip - 1)) & 127) * 4;
-			break;
+	case DEM_INVUSE:
+	case DEM_INVDROP:
+		SkipInt32(stream);
+		if (cmd == DEM_INVDROP)
+			SkipInt32(stream);
+		break;
 
-		case DEM_RUNSPECIAL:
-			skip = 3 + *(stream.Data() + 2) * 4;
-			break;
+	case DEM_SUMMON:
+	case DEM_SUMMONFRIEND:
+	case DEM_SUMMONFOE:
+	case DEM_SUMMONMBF:
+	case DEM_SUMMON2:
+	case DEM_SUMMONFRIEND2:
+	case DEM_SUMMONFOE2:
+		SkipString(stream);
+		if (cmd >= DEM_SUMMON2 && cmd <= DEM_SUMMONFOE2)
+		{
+			SkipInt16(stream, 2u);
+			SkipInt8(stream);
+			SkipInt32(stream, 5u);
+		}
+		break;
 
-		case DEM_CONVREPLY:
-			skip = 3;
-			break;
+	case DEM_SPRAY:
+		SkipString(stream);
+		break;
 
-		case DEM_SETSLOT:
-		case DEM_SETSLOTPNUM:
-			{
-				skip = 2 + (cmd == DEM_SETSLOTPNUM);
-				for (int numweapons = stream[skip-1]; numweapons > 0; --numweapons)
-					skip += 1 + (stream[skip] >> 7);
-			}
-			break;
+	case DEM_MDK:
+		SkipString(stream);
+		break;
 
-		case DEM_ADDSLOT:
-		case DEM_ADDSLOTDEFAULT:
-			skip = 2 + (stream[1] >> 7);
-			break;
+	case DEM_SAVEGAME:
+		SkipString(stream);
+		SkipString(stream);
+		break;
 
-		case DEM_SETPITCHLIMIT:
-			skip = 2;
-			break;
+	case DEM_FOV:
+		SkipFloat(stream);
+		break;
+
+	case DEM_MYFOV:
+		SkipFloat(stream);
+		break;
+
+	case DEM_RUNSCRIPT:
+	case DEM_RUNSCRIPT2:
+		SkipInt16(stream);
+		SkipScript(stream);
+		break;
+
+	case DEM_RUNNAMEDSCRIPT:
+		SkipString(stream);
+		SkipScript(stream);
+		break;
+
+	case DEM_RUNSPECIAL:
+		SkipInt16(stream);
+		SkipInt32(stream, ReadInt8(stream));
+		break;
+
+	case DEM_MORPHEX:
+		SkipString(stream);
+		break;
+
+	case DEM_ADDCONTROLLER:
+		SkipInt8(stream);
+		break;
+
+	case DEM_DELCONTROLLER:
+		SkipInt8(stream);
+		break;
+
+	case DEM_KILLCLASSCHEAT:
+		SkipString(stream);
+		break;
+
+	case DEM_REMOVE:
+		SkipString(stream);
+		break;
+
+	case DEM_CONVREPLY:
+	case DEM_CONVCLOSE:
+	case DEM_CONVNULL:
+		P_SkipConversationCommand(cmd, stream);
+		break;
+
+	case DEM_SETSLOT:
+	case DEM_SETSLOTPNUM:
+		{
+			if (cmd == DEM_SETSLOTPNUM)
+				SkipInt8(stream);
+			SkipInt8(stream);
+			uint8_t count = ReadInt8(stream);
+			for (size_t i = 0u; i < count; ++i)
+				Net_SkipWeapon(stream);
+		}
+		break;
+
+	case DEM_ADDSLOT:
+		SkipInt8(stream);
+		Net_SkipWeapon(stream);
+		break;
+
+	case DEM_ADDSLOTDEFAULT:
+		SkipInt8(stream);
+		Net_SkipWeapon(stream);
+		break;
+
+	case DEM_SETPITCHLIMIT:
+		SkipInt8(stream, 2u);
+		break;
+
+	case DEM_NETEVENT:
+		SkipString(stream);
+		SkipInt8(stream);
+		SkipInt32(stream, 3u);
+		SkipInt8(stream);
+		break;
+
+	case DEM_ZSC_CMD:
+		SkipString(stream);
+		SkipInt8(stream, ReadInt16(stream));
+		break;
+
+	case DEM_CHANGESKILL:
+		SkipInt32(stream);
+		break;
+
+	case DEM_KICK:
+		SkipInt8(stream);
+		break;
+
+	case DEM_WEAPSELECT:
+		SkipInt8(stream);
+		break;
 	}
-
-	AdvanceStream(stream, skip);
 }
 
 // This was taken out of shared_hud, because UI code shouldn't do low level calculations that may change if the backing implementation changes.

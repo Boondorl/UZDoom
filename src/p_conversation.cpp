@@ -655,7 +655,7 @@ static void HandleReply(player_t *player, bool isconsole, int nodenum, int reply
 //
 //============================================================================
 
-void P_ConversationCommand (int netcode, int pnum, TArrayView<uint8_t>& stream)
+void P_ConversationCommand (int netcode, int pnum, ByteReader& stream)
 {
 	player_t *player = &players[pnum];
 
@@ -684,6 +684,15 @@ void P_ConversationCommand (int netcode, int pnum, TArrayView<uint8_t>& stream)
 		{
 			ClearConversationStuff(player);
 		}
+	}
+}
+
+void P_SkipConversationCommand(int netcode, ByteReader& stream)
+{
+	if (netcode == DEM_CONVREPLY)
+	{
+		SkipInt16(stream);
+		SkipInt8(stream);
 	}
 }
 

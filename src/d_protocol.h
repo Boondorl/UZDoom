@@ -42,7 +42,7 @@
 #define NETD_ID		BIGE_ID('N','E','T','D')
 #define WEAP_ID		BIGE_ID('W','E','A','P')
 
-constexpr int MoreButtons = 0x80;
+constexpr uint8_t MoreButtons = 0x80;
 
 struct zdemoheader_s {
 	uint8_t	demovermajor;
@@ -54,20 +54,23 @@ struct zdemoheader_s {
 	uint8_t	consoleplayer;
 };
 
+// The fields in this should always be given an exact size since it's read
+// over the network and cannot be outside of these ranges without changing
+// the appropriate networking code.
 struct usercmd_t
 {
 	uint32_t	buttons;
-	short	pitch;			// up/down
-	short	yaw;			// left/right
-	short	roll;			// "tilt"
-	short	forwardmove;
-	short	sidemove;
-	short	upmove;
+	int16_t		pitch;			// up/down
+	int16_t		yaw;			// left/right
+	int16_t		roll;			// "tilt"
+	int16_t		forwardmove;
+	int16_t		sidemove;
+	int16_t		upmove;
 };
 
 // When transmitted, the above message is preceded by a byte
 // indicating which fields are actually present in the message.
-enum
+enum ECommandFlags : uint8_t
 {
 	UCMDF_BUTTONS		= 0x01,
 	UCMDF_PITCH			= 0x02,
@@ -80,7 +83,7 @@ enum
 
 // When changing the following enum, be sure to update Net_SkipCommand()
 // and Net_DoCommand() in d_net.cpp.
-enum EDemoCommand
+enum EDemoCommand : uint8_t
 {
 	DEM_BAD,			//  0 Bad command
 	DEM_USERCMD,		//  1 Player movement
@@ -165,7 +168,7 @@ enum EDemoCommand
 };
 
 // The following are implemented by cht_DoCheat in m_cheat.cpp
-enum ECheatCommand
+enum ECheatCommand : uint8_t
 {
 	CHT_GOD,
 	CHT_NOCLIP,
@@ -223,16 +226,16 @@ enum ECheatCommand
 	CHT_MASSACRE2
 };
 
-void StartChunk (int id, TArrayView<uint8_t>& stream);
-void FinishChunk (TArrayView<uint8_t>& stream);
-void SkipChunk (TArrayView<uint8_t>& stream);
+void StartChunk(ByteWriter& stream, int id);
+void FinishChunk(ByteWriter& stream);
+void SkipChunk(ByteReader& stream);
 
-void UnpackUserCmd(usercmd_t& ucmd, const usercmd_t* basis, TArrayView<uint8_t>& stream);
-void PackUserCmd(const usercmd_t& ucmd, const usercmd_t* basis, TArrayView<uint8_t>& stream);
-void WriteUserCmdMessage(const usercmd_t& ucmd, const usercmd_t *basis, TArrayView<uint8_t>& stream);
+void UnpackUserCmd(usercmd_t& ucmd, const usercmd_t* basis, ByteReader& stream);
+void PackUserCmd(const usercmd_t& ucmd, const usercmd_t* basis, ByteWriter& stream);
+void WriteUserCmdMessage(const usercmd_t& ucmd, const usercmd_t *basis, ByteWriter& stream);
 
-void SkipUserCmdMessage(TArrayView<uint8_t>& stream);
-void ReadUserCmdMessage(TArrayView<uint8_t>& stream, int player, int tic);
+void SkipUserCmdMessage(ByteReader& stream);
+void ReadUserCmdMessage(ByteReader& stream, int player, int tic);
 void RunPlayerCommands(int player, int tic);
 
 #endif //__D_PROTOCOL_H__

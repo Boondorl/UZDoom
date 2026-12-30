@@ -25,6 +25,8 @@
 
 #include "c_cvars.h"
 
+class ByteReader;
+
 enum
 {
 	GENDER_MALE,
@@ -45,10 +47,11 @@ void D_UserInfoChanged (FBaseCVar *info);
 
 bool D_SendServerInfoChange (FBaseCVar *cvar, UCVarValue value, ECVarType type);
 bool D_SendServerFlagChange (FBaseCVar *cvar, int bitnum, bool set, bool silent);
-void D_DoServerInfoChange (TArrayView<uint8_t>& stream, bool singlebit);
+void D_DoServerInfoChange(ByteReader& stream, bool singlebit);
+void D_SkipServerInfoChange(ByteReader& stream);
 
 FString D_GetUserInfoStrings(int pnum, bool compact = false);
-void D_ReadUserInfoStrings (int player, TArrayView<uint8_t>& stream, bool update);
+void D_ReadUserInfoStrings (int player, const FString& stream, bool update);
 
 struct FPlayerColorSet;
 void D_GetPlayerColor (int player, float *h, float *s, float *v, FPlayerColorSet **colorset);

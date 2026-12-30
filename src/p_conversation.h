@@ -88,7 +88,8 @@ void P_FreeStrifeConversations ();
 void P_StartConversation (AActor *npc, AActor *pc, bool facetalker, bool saveangle);
 void P_ResumeConversation ();
 
-void P_ConversationCommand (int netcode, int player, TArrayView<uint8_t>& stream);
+void P_ConversationCommand (int netcode, int player, ByteReader& stream);
+void P_SkipConversationCommand(int netcode, ByteReader& stream);
 
 
 #endif

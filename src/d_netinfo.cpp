@@ -240,9 +240,8 @@ void D_PickRandomTeam (int player)
 {
 	static char teamline[8] = "\\team\\X";
 
-	auto foo = TArrayView((uint8_t *)teamline, sizeof(teamline));
 	teamline[6] = (char)D_PickRandomTeam() + '0';
-	D_ReadUserInfoStrings (player, foo, teamplay);
+	D_ReadUserInfoStrings (player, teamline, teamplay);
 }
 
 int D_PickRandomTeam ()
@@ -572,7 +571,7 @@ void D_UserInfoChanged (FBaseCVar *cvar)
 	Net_WriteString (foo);
 }
 
-static const char *SetServerVar (char *name, ECVarType type, TArrayView<uint8_t>& stream, bool singlebit)
+static const char *SetServerVar (char *name, ECVarType type, ByteReader& stream, bool singlebit)
 {
 	FBaseCVar *var = FindCVar (name, NULL);
 	UCVarValue value;
@@ -605,10 +604,10 @@ static const char *SetServerVar (char *name, ECVarType type, TArrayView<uint8_t>
 	{
 		switch (type)
 		{
-		case CVAR_Bool:		value.Bool = ReadInt8 (stream) ? 1 : 0;	break;
-		case CVAR_Int:		value.Int = ReadInt32 (stream);			break;
-		case CVAR_Float:	value.Float = ReadFloat (stream);		break;
-		case CVAR_String:	value.String = ReadString (stream);		break;
+		case CVAR_Bool:		value.Bool = ReadInt8(stream) ? true : false;			break;
+		case CVAR_Int:		value.Int = ReadInt32(stream);							break;
+		case CVAR_Float:	value.Float = ReadFloat(stream);						break;
+		case CVAR_String:	value.String = strdup(ReadString(stream).GetChars());	break;
 		default: break;	// Silence GCC
 		}
 	}
@@ -664,7 +663,7 @@ bool D_SendServerInfoChange (FBaseCVar *cvar, UCVarValue value, ECVarType type)
 
 		Net_WriteInt8(DEM_SINFCHANGED);
 		Net_WriteInt8((uint8_t)(namelen | (type << 6)));
-		Net_WriteBytes((uint8_t*)cvar->GetName(), (int)namelen);
+		Net_WriteBytes({ (uint8_t*)cvar->GetName(), namelen });
 		switch (type)
 		{
 		case CVAR_Bool:		Net_WriteInt8(value.Bool);		break;
@@ -695,14 +694,14 @@ bool D_SendServerFlagChange (FBaseCVar *cvar, int bitnum, bool set, bool silent)
 
 		Net_WriteInt8(DEM_SINFCHANGEDXOR);
 		Net_WriteInt8((uint8_t)namelen);
-		Net_WriteBytes((uint8_t*)cvar->GetName(), namelen);
+		Net_WriteBytes({ (uint8_t*)cvar->GetName(), (size_t)namelen });
 		Net_WriteInt8(uint8_t(bitnum | (set << 5)));
 		return true;
 	}
 	return false;
 }
 
-void D_DoServerInfoChange (TArrayView<uint8_t>& stream, bool singlebit)
+void D_DoServerInfoChange(ByteReader& stream, bool singlebit)
 {
 	const char *value;
 	char name[64];
@@ -714,14 +713,21 @@ void D_DoServerInfoChange (TArrayView<uint8_t>& stream, bool singlebit)
 	len &= 0x3f;
 	if (len == 0)
 		return;
-	auto dst = TArrayView((uint8_t*)name, len);
-	ReadBytes(dst, stream);
+
+	stream.ReadRange<char>({ name, (size_t)len });
 	name[len] = 0;
 
 	if ( (value = SetServerVar (name, (ECVarType)type, stream, singlebit)) && netgame)
 	{
 		Printf ("%s changed to %s\n", name, value);
 	}
+}
+
+void D_SkipServerInfoChange(ByteReader& stream)
+{
+	uint8_t len = ReadInt8(stream) & 0x3f;
+	if (len)
+		stream.Skip<char>(len);
 }
 
 static int userinfosortfunc(const void *a, const void *b)
@@ -799,12 +805,12 @@ FString D_GetUserInfoStrings(int pnum, bool compact)
 	return result;
 }
 
-void D_ReadUserInfoStrings (int pnum, TArrayView<uint8_t>& stream, bool update)
+void D_ReadUserInfoStrings (int pnum, const FString& stream, bool update)
 {
 	userinfo_t *info = &players[pnum].userinfo;
 	TArray<FName> compact_names(info->CountUsed());
 	FBaseCVar **cvar_ptr;
-	const char *ptr = (const char *)stream.Data();
+	const char *ptr = stream.GetChars();
 	const char *breakpt;
 	FString value;
 	bool compact;
@@ -935,7 +941,6 @@ void D_ReadUserInfoStrings (int pnum, TArrayView<uint8_t>& stream, bool update)
 			}
 		}
 	}
-	AdvanceStream(stream, strlen((char*)stream.Data()) + 1);
 }
 
 void WriteUserInfo(FSerializer &arc, userinfo_t &info)

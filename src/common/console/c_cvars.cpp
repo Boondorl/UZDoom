@@ -25,6 +25,7 @@
 #include <assert.h>
 #include <string.h>
 
+#include "bytestream.h"
 #include "c_cvars.h"
 #include "c_dispatch.h"
 #include "cmdlib.h"
@@ -1239,10 +1240,10 @@ void FilterCompactCVars (TArray<FBaseCVar *> &cvars, uint32_t filter)
 	}
 }
 
-void C_WriteCVars (TArrayView<uint8_t>& demo_p, uint32_t filter, bool compact)
+void C_WriteCVars(ByteWriter& demo_p, uint32_t filter, bool compact)
 {
 	FString dump = C_GetMassCVarString(filter, compact);
-	WriteFString(dump, demo_p);
+	WriteString(demo_p, dump);
 }
 
 FString C_GetMassCVarString (uint32_t filter, bool compact)
@@ -1278,72 +1279,35 @@ FString C_GetMassCVarString (uint32_t filter, bool compact)
 	return dump;
 }
 
-void C_ReadCVars (TArrayView<uint8_t>& demo_p)
+void C_ReadCVars(const FString& demo_p)
 {
-	char *ptr = (char *)demo_p.Data();
-	char *breakpt;
-
-	if (*ptr++ != '\\')
+	auto start = demo_p.IndexOf('\\');
+	if (start != 0)
 		return;
 
-	if (*ptr == '\\')
+	if (demo_p.IndexOf('\\', start + 1) == 0)
 	{       // compact mode
-		TArray<FBaseCVar *> cvars;
-		FBaseCVar *cvar;
-		uint32_t filter;
-
-		ptr++;
-		breakpt = strchr (ptr, '\\');
-		*breakpt = 0;
-		filter = strtoul (ptr, NULL, 16);
-		*breakpt = '\\';
-		ptr = breakpt + 1;
-
-		FilterCompactCVars (cvars, filter);
-
-		while (cvars.Pop (cvar))
+		TArray<FString> values = demo_p.Mid(2u).Split('\\');
+		uint32_t filter = values[0].ToULong(16);
+		TArray<FBaseCVar*> cvars = {};
+		FilterCompactCVars(cvars, filter);
+		for (size_t i = 1u; i < values.Size(); ++i)
 		{
-			UCVarValue val;
-			breakpt = strchr (ptr, '\\');
-			if (breakpt)
-				*breakpt = 0;
-			val.String = ptr;
-			cvar->ForceSet (val, CVAR_String);
-			if (breakpt)
-			{
-				*breakpt = '\\';
-				ptr = breakpt + 1;
-			}
-			else
+			FBaseCVar* cvar = nullptr;
+			cvars.Pop(cvar);
+			if (cvar == nullptr)
 				break;
+
+			UCVarValue val = { values[i].GetChars() };
+			cvar->ForceSet(val, CVAR_String);
 		}
 	}
 	else
 	{
-		char *value;
-
-		while ( (breakpt = strchr (ptr, '\\')) )
-		{
-			*breakpt = 0;
-			value = breakpt + 1;
-			if ( (breakpt = strchr (value, '\\')) )
-				*breakpt = 0;
-
-			cvar_set (ptr, value);
-
-			*(value - 1) = '\\';
-			if (breakpt)
-			{
-				*breakpt = '\\';
-				ptr = breakpt + 1;
-			}
-			else
-			{
-				break;
-			}
-		}
+		TArray<FString> values = demo_p.Mid(1u).Split('\\');
+		for (size_t i = 0u; i < values.Size(); i += 2u)
+			cvar_set(values[i].GetChars(), values[i + 1u].GetChars());
 	}
-	AdvanceStream(demo_p, strlen((char*)demo_p.Data()) + 1);
 }
 
 struct FCVarBackup

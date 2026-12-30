@@ -47,6 +47,7 @@
 #	endif
 #endif
 
+#include "bytestream.h"
 #include "c_cvars.h"
 #include "cmdlib.h"
 #include "engineerrors.h"
@@ -171,9 +172,10 @@ FClientStack NetworkClients = {};
 uint8_t	TicDup = 1u;
 int	MaxClients = 1;
 int RemoteClient = -1;
-size_t NetBufferLength = 0u;
-uint8_t NetBuffer[MAX_MSGLEN] = {};
+ByteWriter NetWriter = {};
+ByteReader NetReader = {};
 
+static uint8_t		NetBuffer[MAX_MSGLEN] = {}; // This is only used as a form of holding information before sending it to the transmission buffer.
 static FRandom		GameIDGen = {};
 static uint8_t		GameID[8] = {};
 static u_short		GamePort = (IPPORT_USERRESERVED + 29);
@@ -193,14 +195,14 @@ CUSTOM_CVAR(String, net_password, "", CVAR_IGNORE)
 }
 
 // Game-specific API
-size_t Net_SetEngineInfo(uint8_t*& stream);
-FVerificationError Net_VerifyEngine(uint8_t*& stream, size_t& offset);
+void Net_SetEngineInfo(ByteWriter& stream);
+FVerificationError Net_VerifyEngine(ByteReader& stream);
 void Net_SetupUserInfo();
 const char* Net_GetClientName(int client, unsigned int charLimit);
-void Net_SetUserInfo(int client, TArrayView<uint8_t>& stream);
-void Net_ReadUserInfo(int client, TArrayView<uint8_t>& stream);
-void Net_ReadGameInfo(TArrayView<uint8_t>& stream);
-void Net_SetGameInfo(TArrayView<uint8_t>& stream);
+void Net_SetUserInfo(int client, ByteWriter& stream);
+void Net_ReadUserInfo(int client, ByteReader& stream);
+void Net_ReadGameInfo(ByteReader& stream);
+void Net_SetGameInfo(ByteWriter& stream);
 
 static SOCKET CreateUDPSocket()
 {
@@ -491,44 +493,55 @@ static int FindClient(const sockaddr_in& address)
 	return i >= MaxClients ? -1 : i;
 }
 
-static void SendPacket(const sockaddr_in& to)
+static void SendData(const sockaddr_in& to, std::span<const uint8_t> data)
 {
-	// Huge packets should be sent out as sequences, not as one big packet, otherwise it's prone
-	// to high amounts of congestion and reordering needed.
-	if (NetBufferLength > MAX_MSGLEN)
-		I_FatalError("Netbuffer overflow: Tried to send %zu bytes of data", NetBufferLength);
+	const auto size = data.size();
+	if (!size)
+		return;
 
-	assert(!(NetBuffer[0] & NCMD_FLAG_COMPRESSED));
+	assert(!(data[0] & NCMD_FLAG_COMPRESSED));
 
-	uint8_t* dataStart = &TransmitBuffer[4];
-	uLong size = MaxTransmitSize - 5u;
-	assert((NetBufferLength) <= ULONG_MAX);
-	if (NetBufferLength >= MinCompressionSize)
+	auto dataStart = &TransmitBuffer[4];
+	uLong transmitSize = MaxTransmitSize - 5u;
+	if (size >= MinCompressionSize)
 	{
-		*dataStart = NetBuffer[0] | NCMD_FLAG_COMPRESSED;
-		const int res = compress2(dataStart + 1, &size, NetBuffer + 1, static_cast<unsigned long>(NetBufferLength - 1u), 9);
+		*dataStart = data[0] | NCMD_FLAG_COMPRESSED;
+		const auto res = compress2(dataStart + 1, &transmitSize, &data[1], static_cast<unsigned long>(size - 1u), 9);
 		if (res != Z_OK)
 			I_Error("Net compression failed (zlib error %d)", res);
 
-		++size;
+		++transmitSize;
 	}
 	else
 	{
-		memcpy(dataStart, NetBuffer, NetBufferLength);
-		size = static_cast<unsigned long>(NetBufferLength);
+		memcpy(dataStart, &data[0], size);
+		transmitSize = static_cast<unsigned long>(size);
 	}
 
-	if (size + 4 > MaxTransmitSize)
-		I_Error("Failed to compress data down to acceptable transmission size");
+	if (transmitSize + 4u > MaxTransmitSize)
+		I_FatalError("Failed to compress data down to acceptable transmission size");
 
 	// If a connection packet, don't check the game id since they might not have it yet.
-	const uint32_t crc = GetPacketType(NetBuffer[0]) == NCMD_CONNECT ? CalcCRC32(dataStart, size) : AddCRC32(CalcCRC32(dataStart, size), GameID, std::extent_v<decltype(GameID)>);
+	const uint32_t crc = GetPacketType(data[0]) == NCMD_CONNECT ? CalcCRC32(dataStart, transmitSize) : AddCRC32(CalcCRC32(dataStart, transmitSize), GameID, std::extent_v<decltype(GameID)>);
 	TransmitBuffer[0] = crc >> 24;
 	TransmitBuffer[1] = crc >> 16;
 	TransmitBuffer[2] = crc >> 8;
 	TransmitBuffer[3] = crc;
 
-	sendto(MySocket, (const char*)TransmitBuffer, size + 4, 0, (const sockaddr*)&to, sizeof(to));
+	sendto(MySocket, (const char*)TransmitBuffer, transmitSize + 4u, 0, (const sockaddr*)&to, sizeof(to));
+}
+
+static void SendPacket(const sockaddr_in& to)
+{
+	auto data = NetWriter.GetStream();
+	if (data.size() > MAX_MSGLEN)
+	{
+		// Huge packets should be sent out as sequences, not as one big packet, otherwise it's prone
+		// to high amounts of congestion and reordering needed.
+		I_FatalError("Netbuffer overflow: Tried to send %zu bytes of data", data.size());
+	}
+	memcpy(NetBuffer, &data[0], data.size());
+	SendData(to, { NetBuffer, data.size() });
 }
 
 static void GetPacket(sockaddr_in* const from = nullptr)
@@ -573,7 +586,7 @@ static void GetPacket(sockaddr_in* const from = nullptr)
 	}
 	else if (msgSize >= MIN_MSGLEN)
 	{
-		const uint8_t* dataStart = &TransmitBuffer[4];
+		auto dataStart = &TransmitBuffer[4];
 		const auto type = GetPacketType(*dataStart);
 		if (client == -1 && type != NCMD_CONNECT)
 		{
@@ -581,10 +594,8 @@ static void GetPacket(sockaddr_in* const from = nullptr)
 		}
 		else if (client == -1 && bGameStarted)
 		{
-			NetBuffer[0] = NCMD_CONNECT;
-			NetBuffer[1] = PRE_IN_PROGRESS;
-			NetBufferLength = 2u;
-			SendPacket(fromAddress);
+			constexpr uint8_t Started[2] = { NCMD_CONNECT, PRE_IN_PROGRESS };
+			SendData(fromAddress, Started);
 			msgSize = 0;
 		}
 		else
@@ -603,7 +614,7 @@ static void GetPacket(sockaddr_in* const from = nullptr)
 				if (GetPacketFlags(*dataStart) & NCMD_FLAG_COMPRESSED)
 				{
 					uLongf size = MAX_MSGLEN - 1;
-					int err = uncompress(NetBuffer + 1, &size, dataStart + 1, msgSize - 5);
+					int err = uncompress(&NetBuffer[1], &size, dataStart + 1, msgSize - 5);
 					if (err != Z_OK)
 					{
 						Printf("Net decompression failed (zlib error %s)\n", M_ZLibError(err).GetChars());
@@ -618,7 +629,7 @@ static void GetPacket(sockaddr_in* const from = nullptr)
 				else
 				{
 					msgSize -= 4;
-					memcpy(NetBuffer + 1, dataStart + 1, msgSize - 1);
+					memcpy(&NetBuffer[1], dataStart + 1, msgSize - 1);
 				}
 			}
 		}
@@ -630,7 +641,10 @@ static void GetPacket(sockaddr_in* const from = nullptr)
 	}
 
 	RemoteClient = client;
-	NetBufferLength = max<int>(msgSize, 0);
+	if (msgSize > 0)
+		NetReader.Set<uint8_t>({ NetBuffer, (size_t)msgSize });
+	else
+		NetReader.Clear();
 	if (from != nullptr)
 		*from = fromAddress;
 }
@@ -665,32 +679,31 @@ static bool ClientGotAck(size_t client, size_t from)
 static bool GetConnection(sockaddr_in& from)
 {
 	GetPacket(&from);
-	return NetBufferLength > 0;
+	return NetReader.Size();
 }
 
 static void RejectConnection(const sockaddr_in& to, ENetConnectType reason)
 {
-	NetBuffer[0] = NCMD_CONNECT;
-	NetBuffer[1] = reason;
-	NetBufferLength = 2u;
-
+	NetWriter.Reset();
+	NetWriter.Write<ENetPacketType>(NCMD_CONNECT);
+	NetWriter.Write<ENetConnectType>(reason);
 	SendPacket(to);
 }
 
 static void SendVerificationError(const sockaddr_in& to, const FVerificationError& error)
 {
-	NetBuffer[0] = NCMD_CONNECT;
-	NetBuffer[1] = PRE_VERIFICATION_ERROR;
-	NetBuffer[2] = error.Error;
+	NetWriter.Reset();
+	NetWriter.Write<ENetPacketType>(NCMD_CONNECT);
+	NetWriter.Write<ENetConnectType>(PRE_VERIFICATION_ERROR);
+	NetWriter.Write<FVerificationError::EVerifyError>(error.Error);
 	if (error.Error == FVerificationError::VE_ENGINE)
 	{
-		NetBuffer[3] = error.Major;
-		NetBuffer[4] = error.Minor;
-		NetBuffer[5] = error.Revision;
-		NetBuffer[6] = error.NetMajor;
-		NetBuffer[7] = error.NetMinor;
-		NetBuffer[8] = error.NetRevision;
-		NetBufferLength = 9u;
+		NetWriter.Write<uint8_t>(error.Major);
+		NetWriter.Write<uint8_t>(error.Minor);
+		NetWriter.Write<uint8_t>(error.Revision);
+		NetWriter.Write<uint8_t>(error.NetMajor);
+		NetWriter.Write<uint8_t>(error.NetMinor);
+		NetWriter.Write<uint8_t>(error.NetRevision);
 	}
 	else
 	{
@@ -702,17 +715,9 @@ static void SendVerificationError(const sockaddr_in& to, const FVerificationErro
 		else if (error.Error == FVerificationError::VE_FILE_MISSING)
 			ar = &error.MissingFiles;
 
-		NetBuffer[3] = (ar->Size() >> 24);
-		NetBuffer[4] = (ar->Size() >> 16);
-		NetBuffer[5] = (ar->Size() >> 8);
-		NetBuffer[6] = ar->Size();
-		size_t i = 7u;
+		NetWriter.Write<uint32_t>(ar->Size());
 		for (auto& file : *ar)
-		{
-			memcpy(&NetBuffer[i], file.GetChars(), file.Len() + 1u);
-			i += file.Len() + 1u;
-		}
-		NetBufferLength = i;
+			NetWriter.WriteString(file.GetChars());
 	}
 
 	SendPacket(to);
@@ -745,10 +750,10 @@ static void RemoveClientConnection(int client)
 	I_NetLog("Client %u left the lobby", client);
 
 	// Let everyone else know the user left as well.
-	NetBuffer[0] = NCMD_CONNECT;
-	NetBuffer[1] = PRE_DISCONNECT;
-	NetBuffer[2] = client;
-	NetBufferLength = 3u;
+	NetWriter.Reset();
+	NetWriter.Write<ENetPacketType>(NCMD_CONNECT);
+	NetWriter.Write<ENetConnectType>(PRE_DISCONNECT);
+	NetWriter.Write<uint8_t>(client);
 
 	for (int i = 1; i < MaxClients; ++i)
 	{
@@ -768,9 +773,9 @@ void HandleIncomingConnection()
 
 	if (Connected[RemoteClient].Status == CSTAT_READY)
 	{
-		NetBuffer[0] = NCMD_CONNECT;
-		NetBuffer[1] = PRE_GO;
-		NetBufferLength = 2u;
+		NetWriter.Reset();
+		NetWriter.Write<ENetPacketType>(NCMD_CONNECT);
+		NetWriter.Write<ENetConnectType>(PRE_GO);
 		SendPacket(Connected[RemoteClient].Address);
 	}
 }
@@ -817,7 +822,7 @@ static bool Host_CheckForConnections(void* connected)
 	sockaddr_in from;
 	while (GetConnection(from))
 	{
-		const auto type = GetPacketType(NetBuffer[0]);
+		const auto type = GetPacketType(NetReader.Read<uint8_t>());
 		if (type == NCMD_DISCONNECT)
 		{
 			if (RemoteClient >= 0)
@@ -833,13 +838,13 @@ static bool Host_CheckForConnections(void* connected)
 		if (type != NCMD_CONNECT)
 			continue;
 
-		if (NetBuffer[1] == PRE_CONNECT)
+		const auto connectType = NetReader.Read<ENetConnectType>();
+		if (connectType == PRE_CONNECT)
 		{
 			if (RemoteClient >= 0)
 				continue;
 
-			uint8_t* engineInfo = &NetBuffer[2];
-			size_t passwordOffset = 0u;
+			std::string password = {};
 			size_t banned = 0u;
 			FVerificationError error = {};
 			for (; banned < BannedConnections.Size(); ++banned)
@@ -852,7 +857,7 @@ static bool Host_CheckForConnections(void* connected)
 			{
 				RejectConnection(from, PRE_BANNED);
 			}
-			else if ((error = Net_VerifyEngine(engineInfo, passwordOffset)).Error != FVerificationError::VE_NONE
+			else if ((error = Net_VerifyEngine(NetReader)).Error != FVerificationError::VE_NONE
 					&& (error.Error == FVerificationError::VE_ENGINE || !SkipFileVerification))
 			{
 				SendVerificationError(from, error);
@@ -865,7 +870,7 @@ static bool Host_CheckForConnections(void* connected)
 			{
 				RejectConnection(from, PRE_IN_PROGRESS);
 			}
-			else if (hasPassword && strcmp(net_password, (const char*)&NetBuffer[2u + passwordOffset]))
+			else if (hasPassword && NetReader.ReadString(password) && strcmp(net_password, password.c_str()))
 			{
 				RejectConnection(from, PRE_WRONG_PASSWORD);
 			}
@@ -883,29 +888,30 @@ static bool Host_CheckForConnections(void* connected)
 				I_NetUpdatePlayers(*connectedPlayers, MaxClients);
 			}
 		}
-		else if (NetBuffer[1] == PRE_USER_INFO)
+		else if (connectType == PRE_USER_INFO)
 		{
 			if (Connected[RemoteClient].Status == CSTAT_CONNECTING)
 			{
-				TArrayView<uint8_t> stream = TArrayView(&NetBuffer[2], MAX_MSGLEN-2);
-				Net_ReadUserInfo(RemoteClient, stream);
+				Net_ReadUserInfo(RemoteClient, NetReader);
 				Connected[RemoteClient].Status = CSTAT_WAITING;
 				I_NetClientConnected(RemoteClient, 16u);
 			}
 		}
-		else if (NetBuffer[1] == PRE_USER_INFO_ACK)
+		else if (connectType == PRE_USER_INFO_ACK)
 		{
-			SetClientAck(RemoteClient, NetBuffer[2], true);
+			SetClientAck(RemoteClient, NetReader.Read<uint8_t>(), true);
 		}
-		else if (NetBuffer[1] == PRE_GAME_INFO_ACK)
+		else if (connectType == PRE_GAME_INFO_ACK)
 		{
 			Connected[RemoteClient].bHasGameInfo = true;
 		}
 	}
 
+	NetWriter.Reset();
+	NetWriter.Write<ENetPacketType>(NCMD_CONNECT);
+	NetWriter.Mark();
 	const size_t addrSize = sizeof(sockaddr_in);
 	bool ready = true;
-	NetBuffer[0] = NCMD_CONNECT;
 	for (int client = 1; client < MaxClients; ++client)
 	{
 		auto& con = Connected[client];
@@ -915,39 +921,37 @@ static bool Host_CheckForConnections(void* connected)
 
 		if (con.Status == CSTAT_CONNECTING)
 		{
-			NetBuffer[1] = PRE_CONNECT_ACK;
-			NetBuffer[2] = client;
-			NetBuffer[3] = *connectedPlayers;
-			NetBuffer[4] = MaxClients;
-			NetBufferLength = 5u;
+			NetWriter.Write<ENetConnectType>(PRE_CONNECT_ACK);
+			NetWriter.Write<uint8_t>(client);
+			NetWriter.Write<uint8_t>(*connectedPlayers);
+			NetWriter.Write<uint8_t>(MaxClients);
 			SendPacket(con.Address);
+			NetWriter.Restore(true);
 		}
 		else if (con.Status == CSTAT_WAITING)
 		{
 			bool clientReady = true;
 			if (!ClientGotAck(client, client))
 			{
-				NetBuffer[1] = PRE_USER_INFO_ACK;
-				NetBufferLength = 2u;
+				NetWriter.Write<ENetConnectType>(PRE_USER_INFO_ACK);
 				SendPacket(con.Address);
+				NetWriter.Restore(true);
 				clientReady = false;
 			}
 
 			if (!con.bHasGameInfo)
 			{
-				NetBuffer[1] = PRE_GAME_INFO;
-				NetBuffer[2] = TicDup;
-				memcpy(&NetBuffer[3], GameID, 8);
-				NetBufferLength = 11u;
-
-				TArrayView<uint8_t> stream = TArrayView(&NetBuffer[NetBufferLength], static_cast<uint32_t>(MAX_MSGLEN - NetBufferLength));
-				Net_SetGameInfo(stream);
-				NetBufferLength += stream.Data() - &NetBuffer[NetBufferLength];
+				NetWriter.Write<ENetConnectType>(PRE_GAME_INFO);
+				NetWriter.Write<uint8_t>(TicDup);
+				NetWriter.WriteRange<uint8_t>(GameID);
+				Net_SetGameInfo(NetWriter);
 				SendPacket(con.Address);
+				NetWriter.Restore(true);
 				clientReady = false;
 			}
 
-			NetBuffer[1] = PRE_USER_INFO;
+			NetWriter.Write<ENetConnectType>(PRE_USER_INFO);
+			NetWriter.Mark();
 			for (int i = 0; i < MaxClients; ++i)
 			{
 				if (i == client || Connected[i].Status == CSTAT_NONE)
@@ -957,23 +961,19 @@ static bool Host_CheckForConnections(void* connected)
 				{
 					if (Connected[i].Status >= CSTAT_WAITING)
 					{
-						NetBuffer[2] = uint8_t(i);
-						NetBufferLength = 3u;
+						NetWriter.Write<uint8_t>(i);
 						// Client will already have the host connection information.
 						if (i > 0)
-						{
-							memcpy(&NetBuffer[NetBufferLength], &Connected[i].Address, addrSize);
-							NetBufferLength += addrSize;
-						}
-
-						TArrayView<uint8_t> stream = TArrayView(&NetBuffer[NetBufferLength], static_cast<uint32_t>(MAX_MSGLEN - NetBufferLength));
-						Net_SetUserInfo(i, stream);
-						NetBufferLength += stream.Data() - &NetBuffer[NetBufferLength];
+							NetWriter.Write<sockaddr_in>(Connected[i].Address);
+						Net_SetUserInfo(i, NetWriter);
 						SendPacket(con.Address);
+						NetWriter.Restore(true);
 					}
 					clientReady = false;
 				}
 			}
+			NetWriter.UndoMark();
+			NetWriter.Restore(true);
 
 			if (clientReady)
 			{
@@ -983,11 +983,11 @@ static bool Host_CheckForConnections(void* connected)
 		}
 		else if (con.Status == CSTAT_READY)
 		{
-			NetBuffer[1] = PRE_HEARTBEAT;
-			NetBuffer[2] = *connectedPlayers;
-			NetBuffer[3] = MaxClients;
-			NetBufferLength = 4u;
+			NetWriter.Write<ENetConnectType>(PRE_HEARTBEAT);
+			NetWriter.Write<uint8_t>(*connectedPlayers);
+			NetWriter.Write<uint8_t>(MaxClients);
 			SendPacket(con.Address);
+			NetWriter.Restore(true);
 		}
 	}
 
@@ -996,8 +996,8 @@ static bool Host_CheckForConnections(void* connected)
 
 static void SendAbort()
 {
-	NetBuffer[0] = NCMD_DISCONNECT;
-	NetBufferLength = 1u;
+	NetWriter.Reset();
+	NetWriter.Write<ENetPacketType>(NCMD_DISCONNECT);
 
 	if (consoleplayer == 0)
 	{
@@ -1068,9 +1068,9 @@ static bool HostGame(int arg)
 
 	I_NetLog("Go");
 
-	NetBuffer[0] = NCMD_CONNECT;
-	NetBuffer[1] = PRE_GO;
-	NetBufferLength = 2u;
+	NetWriter.Reset();
+	NetWriter.Write<ENetPacketType>(NCMD_CONNECT);
+	NetWriter.Write<ENetConnectType>(PRE_GO);
 	for (size_t client = 1u; client < (size_t)MaxClients; ++client)
 	{
 		if (Connected[client].Status != CSTAT_NONE)
@@ -1082,12 +1082,14 @@ static bool HostGame(int arg)
 	return true;
 }
 
-static FString ReadVerificationError(TArrayView<uint8_t> stream)
+static FString ReadVerificationError(ByteReader& stream)
 {
-	if (stream[0] == FVerificationError::VE_ENGINE)
+	const auto error = stream.Read<FVerificationError::EVerifyError>();
+	if (error == FVerificationError::VE_ENGINE)
 	{
-		return FStringf("Engine mismatch: host expected %d.%d.%d, got %d.%d.%d",
-						stream[1], stream[2], stream[3], stream[4], stream[5], stream[6]);
+		return FStringf("Engine mismatch: host expected %u.%u.%u, got %u.%u.%u",
+						stream.Read<uint8_t>(), stream.Read<uint8_t>(), stream.Read<uint8_t>(),
+						stream.Read<uint8_t>(), stream.Read<uint8_t>(), stream.Read<uint8_t>());
 	}
 
 	TMap<FString, FString> files = {};
@@ -1095,7 +1097,7 @@ static FString ReadVerificationError(TArrayView<uint8_t> stream)
 	{
 		if (!fileSystem.IsOptionalResource(i))
 		{
-			const FString crc = fileSystem.GetResourceHash(i);
+			FString crc = fileSystem.GetResourceHash(i);
 			FString name = fileSystem.GetResourceFileName(i);
 			FixPathSeperator(name);
 			auto a = name.Split('/', FString::TOK_SKIPEMPTY);
@@ -1103,48 +1105,47 @@ static FString ReadVerificationError(TArrayView<uint8_t> stream)
 		}
 	}
 
-	const size_t size = (stream[1] << 24) | (stream[2] << 16) | (stream[3] << 8) | stream[4];
-	size_t offset = 5;
-	if (stream[0] == FVerificationError::VE_FILE_UNKNOWN)
+	const size_t size = stream.Read<uint32_t>();
+	if (error == FVerificationError::VE_FILE_UNKNOWN)
 	{
-		FString er = "Host found unknown files:";
-		for (size_t i = 0; i < size; ++i)
+		std::string crc = {};
+		FString e = "Host found unknown files:";
+		for (size_t i = 0u; i < size; ++i)
 		{
-			const FString crc = (const char *)&stream[offset];
-			offset += crc.Len() + 1u;
+			stream.ReadString(crc);
 			auto file = files.CheckKey(crc);
 			if (file != nullptr)
-				er.AppendFormat("\n* %s", file->GetChars());
+				e.AppendFormat("\n* %s", file->GetChars());
 			else
-				er.AppendFormat("\n* <? Unknown file ?>");
+				e.AppendFormat("\n* <? Unknown file ?>");
 		}
-		return er;
+		return e;
 	}
-	else if (stream[0] == FVerificationError::VE_FILE_ORDER)
+	else if (error == FVerificationError::VE_FILE_ORDER)
 	{
-		FString er = "Wrong file order. Expected:";
-		for (size_t i = 0; i < size; ++i)
+		std::string crc = {};
+		FString e = "Wrong file order. Expected:";
+		for (size_t i = 0u; i < size; ++i)
 		{
-			const FString crc = (const char *)&stream[offset];
-			offset += crc.Len() + 1u;
+			stream.ReadString(crc);
 			auto file = files.CheckKey(crc);
 			if (file != nullptr)
-				er.AppendFormat("\n* %s", file->GetChars());
+				e.AppendFormat("\n* %s", file->GetChars());
 			else
-				er.AppendFormat("\n* <? Unknown file ?>");
+				e.AppendFormat("\n* <? Unknown file ?>");
 		}
-		return er;
+		return e;
 	}
-	else if (stream[0] == FVerificationError::VE_FILE_MISSING)
+	else if (error == FVerificationError::VE_FILE_MISSING)
 	{
-		FString er = "Host was expecting missing files:";
-		for (size_t i = 0; i < size; ++i)
+		std::string name = {};
+		FString e = "Host was expecting missing files:";
+		for (size_t i = 0u; i < size; ++i)
 		{
-			const FString file = (const char *)&stream[offset];
-			er.AppendFormat("\n* %s", file.GetChars());
-			offset += file.Len() + 1u;
+			stream.ReadString(name);
+			e.AppendFormat("\n* %s", name.c_str());
 		}
-		return er;
+		return e;
 	}
 
 	return "Unknown error";
@@ -1160,50 +1161,53 @@ static bool Guest_ContactHost(void* unused)
 		if (RemoteClient != 0)
 			continue;
 
-		const auto type = GetPacketType(NetBuffer[0]);
+		const auto type = GetPacketType(NetReader.Read<uint8_t>());
 		if (type == NCMD_DISCONNECT)
 			I_NetError("The host cancelled the game");
 
 		if (type != NCMD_CONNECT)
 			continue;
 
-		if (NetBuffer[1] == PRE_HEARTBEAT)
+		const auto connectType = NetReader.Read<ENetConnectType>();
+		if (connectType == PRE_HEARTBEAT)
 		{
-			MaxClients = NetBuffer[3];
-			I_NetUpdatePlayers(NetBuffer[2], MaxClients);
+			const int connected = NetReader.Read<uint8_t>();
+			MaxClients = NetReader.Read<uint8_t>();
+			I_NetUpdatePlayers(connected, MaxClients);
 		}
-		else if (NetBuffer[1] == PRE_DISCONNECT)
+		else if (connectType == PRE_DISCONNECT)
 		{
-			I_ClearClient(NetBuffer[2]);
-			NetworkClients -= NetBuffer[2];
-			SetClientAck(consoleplayer, NetBuffer[2], false);
-			I_NetClientDisconnected(NetBuffer[2]);
+			const int client = NetReader.Read<uint8_t>();
+			I_ClearClient(client);
+			NetworkClients -= client;
+			SetClientAck(consoleplayer, client, false);
+			I_NetClientDisconnected(client);
 		}
-		else if (NetBuffer[1] == PRE_FULL)
+		else if (connectType == PRE_FULL)
 		{
 			I_NetError("The game is full");
 		}
-		else if (NetBuffer[1] == PRE_IN_PROGRESS)
+		else if (connectType == PRE_IN_PROGRESS)
 		{
 			I_NetError("The game has already started");
 		}
-		else if (NetBuffer[1] == PRE_WRONG_PASSWORD)
+		else if (connectType == PRE_WRONG_PASSWORD)
 		{
 			I_NetError("Invalid password");
 		}
-		else if (NetBuffer[1] == PRE_VERIFICATION_ERROR)
+		else if (connectType == PRE_VERIFICATION_ERROR)
 		{
-			I_NetError(ReadVerificationError(TArrayView{ &NetBuffer[2], (unsigned)(NetBufferLength - 2u) }).GetChars());
+			I_NetError(ReadVerificationError(NetReader).GetChars());
 		}
-		else if (NetBuffer[1] == PRE_KICKED)
+		else if (connectType == PRE_KICKED)
 		{
 			I_NetError("You have been kicked from the game");
 		}
-		else if (NetBuffer[1] == PRE_BANNED)
+		else if (connectType == PRE_BANNED)
 		{
 			I_NetError("You have been banned from the game");
 		}
-		else if (NetBuffer[1] == PRE_CONNECT_ACK)
+		else if (connectType == PRE_CONNECT_ACK)
 		{
 			if (consoleplayer == -1)
 			{
@@ -1211,18 +1215,19 @@ static bool Guest_ContactHost(void* unused)
 				Connected[0].Status = CSTAT_WAITING;
 				I_NetClientUpdated(0);
 
-				consoleplayer = NetBuffer[2];
+				consoleplayer = NetReader.Read<uint8_t>();
 				NetworkClients += consoleplayer;
 				Connected[consoleplayer].Status = CSTAT_CONNECTING;
 				Net_SetupUserInfo();
 
-				MaxClients = NetBuffer[4];
+				const int connected = NetReader.Read<uint8_t>();
+				MaxClients = NetReader.Read<uint8_t>();
 				I_NetMessage("Sending game information");
-				I_NetUpdatePlayers(NetBuffer[3], MaxClients);
+				I_NetUpdatePlayers(connected, MaxClients);
 				I_NetClientConnected(consoleplayer, 16u);
 			}
 		}
-		else if (NetBuffer[1] == PRE_USER_INFO_ACK)
+		else if (connectType == PRE_USER_INFO_ACK)
 		{
 			// The host will only ever send us this to confirm they've gotten our data.
 			SetClientAck(consoleplayer, consoleplayer, true);
@@ -1233,59 +1238,56 @@ static bool Guest_ContactHost(void* unused)
 				I_NetMessage("Waiting for game to start");
 			}
 
-			NetBuffer[0] = NCMD_CONNECT;
-			NetBuffer[1] = PRE_USER_INFO_ACK;
-			NetBuffer[2] = consoleplayer;
-			NetBufferLength = 3u;
+			NetWriter.Reset();
+			NetWriter.Write<ENetPacketType>(NCMD_CONNECT);
+			NetWriter.Write<ENetConnectType>(PRE_USER_INFO_ACK);
+			NetWriter.Write<uint8_t>(consoleplayer);
 			SendPacket(from);
 		}
-		else if (NetBuffer[1] == PRE_GAME_INFO)
+		else if (connectType == PRE_GAME_INFO)
 		{
 			if (!Connected[consoleplayer].bHasGameInfo)
 			{
-				TicDup = clamp<int>(NetBuffer[2], 1, MAXTICDUP);
-				memcpy(GameID, &NetBuffer[3], 8);
-				TArrayView<uint8_t> stream = TArrayView(&NetBuffer[11], MAX_MSGLEN - 11);
-				Net_ReadGameInfo(stream);
+				TicDup = clamp<uint8_t>(NetReader.Read<uint8_t>(), 1u, MAXTICDUP);
+				const uint64_t id = NetReader.Read<uint64_t>();
+				memcpy(GameID, &id, sizeof(id));
+				Net_ReadGameInfo(NetReader);
 				Connected[consoleplayer].bHasGameInfo = true;
 			}
 
-			NetBuffer[0] = NCMD_CONNECT;
-			NetBuffer[1] = PRE_GAME_INFO_ACK;
-			NetBufferLength = 2u;
+			NetWriter.Reset();
+			NetWriter.Write<ENetPacketType>(NCMD_CONNECT);
+			NetWriter.Write<ENetConnectType>(PRE_GAME_INFO_ACK);
 			SendPacket(from);
 		}
-		else if (NetBuffer[1] == PRE_USER_INFO)
+		else if (connectType == PRE_USER_INFO)
 		{
-			const int c = NetBuffer[2];
+			const int c = NetReader.Read<uint8_t>();
 			if (!ClientGotAck(consoleplayer, c))
 			{
 				NetworkClients += c;
-				size_t byte = 3u;
 				if (c > 0)
 				{
 					Connected[c].Status = CSTAT_WAITING;
-					memcpy(&Connected[c].Address, &NetBuffer[byte], addrSize);
-					byte += addrSize;
+					NetReader.Read<sockaddr_in>(Connected[c].Address);
 				}
 				else
 				{
 					Connected[c].Status = CSTAT_READY;
 				}
-				TArrayView<uint8_t> stream = TArrayView(&NetBuffer[byte], static_cast<unsigned>(MAX_MSGLEN - byte));
-				Net_ReadUserInfo(c, stream);
+				Net_ReadUserInfo(c, NetReader);
 				SetClientAck(consoleplayer, c, true);
 
 				I_NetClientConnected(c, 16u);
 			}
 
-			NetBuffer[0] = NCMD_CONNECT;
-			NetBuffer[1] = PRE_USER_INFO_ACK;
-			NetBuffer[2] = c;
-			NetBufferLength = 3u;
+			NetWriter.Reset();
+			NetWriter.Write<ENetPacketType>(NCMD_CONNECT);
+			NetWriter.Write<ENetConnectType>(PRE_USER_INFO_ACK);
+			NetWriter.Write<uint8_t>(c);
 			SendPacket(from);
 		}
-		else if (NetBuffer[1] == PRE_GO)
+		else if (connectType == PRE_GO)
 		{
 			I_NetMessage("Starting game");
 			I_NetLog("Received GO");
@@ -1293,15 +1295,13 @@ static bool Guest_ContactHost(void* unused)
 		}
 	}
 
-	NetBuffer[0] = NCMD_CONNECT;
+	NetWriter.Reset();
+	NetWriter.Write<ENetPacketType>(NCMD_CONNECT);
 	if (consoleplayer == -1)
 	{
-		NetBuffer[1] = PRE_CONNECT;
-		uint8_t* engineInfo = &NetBuffer[2];
-		const size_t end = 2u + Net_SetEngineInfo(engineInfo);
-		const size_t passSize = strlen(net_password) + 1;
-		memcpy(&NetBuffer[end], net_password, passSize);
-		NetBufferLength = end + passSize;
+		NetWriter.Write<ENetConnectType>(PRE_CONNECT);
+		Net_SetEngineInfo(NetWriter);
+		NetWriter.WriteString((const char*)net_password);
 		SendPacket(Connected[0].Address);
 	}
 	else
@@ -1309,18 +1309,13 @@ static bool Guest_ContactHost(void* unused)
 		auto& con = Connected[consoleplayer];
 		if (con.Status == CSTAT_CONNECTING)
 		{
-			NetBuffer[1] = PRE_USER_INFO;
-			NetBufferLength = 2u;
-
-			TArrayView<uint8_t> stream = TArrayView(&NetBuffer[NetBufferLength], static_cast<unsigned>(MAX_MSGLEN - NetBufferLength));
-			Net_SetUserInfo(consoleplayer, stream);
-			NetBufferLength += stream.Data() - &NetBuffer[NetBufferLength];
+			NetWriter.Write<ENetConnectType>(PRE_USER_INFO);
+			Net_SetUserInfo(consoleplayer, NetWriter);
 			SendPacket(Connected[0].Address);
 		}
 		else if (con.Status == CSTAT_WAITING)
 		{
-			NetBuffer[1] = PRE_HEARTBEAT;
-			NetBufferLength = 2u;
+			NetWriter.Write<ENetConnectType>(PRE_HEARTBEAT);
 			SendPacket(Connected[0].Address);
 		}
 	}

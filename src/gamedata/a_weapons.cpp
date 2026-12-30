@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "a_pickups.h"
+#include "bytestream.h"
 #include "gi.h"
 #include "d_player.h"
 #include "c_dispatch.h"
@@ -844,13 +845,11 @@ static int ntoh_cmp(const void *a, const void *b)
 //
 //===========================================================================
 
-void P_WriteDemoWeaponsChunk(TArrayView<uint8_t>& demo)
+void P_WriteDemoWeaponsChunk(ByteWriter& demo)
 {
-	WriteInt16(Weapons_ntoh.Size(), demo);
+	WriteInt16(demo, Weapons_ntoh.Size());
 	for (unsigned int i = 1; i < Weapons_ntoh.Size(); ++i)
-	{
-		WriteString(Weapons_ntoh[i]->TypeName.GetChars(), demo);
-	}
+		WriteString(demo, Weapons_ntoh[i]->TypeName.GetChars());
 }
 
 //===========================================================================
@@ -862,11 +861,11 @@ void P_WriteDemoWeaponsChunk(TArrayView<uint8_t>& demo)
 //
 //===========================================================================
 
-void P_ReadDemoWeaponsChunk(TArrayView<uint8_t>& demo)
+void P_ReadDemoWeaponsChunk(ByteReader& demo)
 {
 	int count, i;
 	PClassActor *type;
-	const char *s;
+	FString s;
 
 	count = ReadInt16(demo);
 	Weapons_ntoh.Resize(count);
@@ -877,7 +876,7 @@ void P_ReadDemoWeaponsChunk(TArrayView<uint8_t>& demo)
 
 	for (i = 1; i < count; ++i)
 	{
-		s = ReadStringConst(demo);
+		s = ReadString(demo);
 		type = PClass::FindActor(s);
 		// If a demo was recorded with a weapon that is no longer present,
 		// should we report it?
@@ -927,7 +926,7 @@ void Net_WriteWeapon(PClassActor *type)
 //
 //===========================================================================
 
-PClassActor *Net_ReadWeapon(TArrayView<uint8_t>& stream)
+PClassActor *Net_ReadWeapon(ByteReader& stream)
 {
 	int index;
 
@@ -941,4 +940,11 @@ PClassActor *Net_ReadWeapon(TArrayView<uint8_t>& stream)
 		return nullptr;
 	}
 	return Weapons_ntoh[index];
+}
+
+void Net_SkipWeapon(ByteReader& stream)
+{
+	int index = ReadInt8(stream);
+	if (index & 0x80)
+		SkipInt8(stream);
 }

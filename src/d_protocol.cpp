@@ -48,7 +48,7 @@ FSerializer& Serialize(FSerializer& arc, const char* key, usercmd_t& cmd, usercm
 	return arc;
 }
 
-void UnpackUserCmd(usercmd_t& cmd, const usercmd_t* basis, TArrayView<uint8_t>& stream)
+void UnpackUserCmd(usercmd_t& cmd, const usercmd_t* basis, ByteReader& stream)
 {
 	if (basis != nullptr)
 	{
@@ -60,7 +60,7 @@ void UnpackUserCmd(usercmd_t& cmd, const usercmd_t* basis, TArrayView<uint8_t>& 
 		memset(&cmd, 0, sizeof(usercmd_t));
 	}
 
-	uint8_t flags = ReadInt8(stream);
+	const auto flags = ReadInt8(stream);
 	if (flags)
 	{
 		// We can support up to 29 buttons using 1 to 4 bytes to store them. The most
@@ -102,11 +102,9 @@ void UnpackUserCmd(usercmd_t& cmd, const usercmd_t* basis, TArrayView<uint8_t>& 
 	}
 }
 
-void PackUserCmd(const usercmd_t& cmd, const usercmd_t* basis, TArrayView<uint8_t>& stream)
+void PackUserCmd(const usercmd_t& cmd, const usercmd_t* basis, ByteWriter& stream)
 {
-	uint8_t flags = 0;
-	auto flagsPosition = TArrayView(stream.Data(), 1);
-
+	uint8_t flags = 0u;
 	usercmd_t blank;
 	if (basis == nullptr)
 	{
@@ -114,7 +112,7 @@ void PackUserCmd(const usercmd_t& cmd, const usercmd_t* basis, TArrayView<uint8_
 		basis = &blank;
 	}
 
-	AdvanceStream(stream, 1); // Make room for the flags.
+	stream.Reserve<uint8_t>("flags");
 	uint32_t buttons_changed = cmd.buttons ^ basis->buttons;
 	if (buttons_changed != 0)
 	{
@@ -134,54 +132,54 @@ void PackUserCmd(const usercmd_t& cmd, const usercmd_t* basis, TArrayView<uint8_
 					bytes[2] |= MoreButtons;
 			}
 		}
-		WriteInt8(bytes[0], stream);
+		WriteInt8(stream, bytes[0]);
 		if (bytes[0] & MoreButtons)
 		{
-			WriteInt8(bytes[1], stream);
+			WriteInt8(stream, bytes[1]);
 			if (bytes[1] & MoreButtons)
 			{
-				WriteInt8(bytes[2], stream);
+				WriteInt8(stream, bytes[2]);
 				if (bytes[2] & MoreButtons)
-					WriteInt8(bytes[3], stream);
+					WriteInt8(stream, bytes[3]);
 			}
 		}
 	}
 	if (cmd.pitch != basis->pitch)
 	{
 		flags |= UCMDF_PITCH;
-		WriteInt16(cmd.pitch, stream);
+		WriteInt16(stream, cmd.pitch);
 	}
 	if (cmd.yaw != basis->yaw)
 	{
 		flags |= UCMDF_YAW;
-		WriteInt16 (cmd.yaw, stream);
+		WriteInt16(stream, cmd.yaw);
 	}
 	if (cmd.forwardmove != basis->forwardmove)
 	{
 		flags |= UCMDF_FORWARDMOVE;
-		WriteInt16 (cmd.forwardmove, stream);
+		WriteInt16(stream, cmd.forwardmove);
 	}
 	if (cmd.sidemove != basis->sidemove)
 	{
 		flags |= UCMDF_SIDEMOVE;
-		WriteInt16(cmd.sidemove, stream);
+		WriteInt16(stream, cmd.sidemove);
 	}
 	if (cmd.upmove != basis->upmove)
 	{
 		flags |= UCMDF_UPMOVE;
-		WriteInt16(cmd.upmove, stream);
+		WriteInt16(stream, cmd.upmove);
 	}
 	if (cmd.roll != basis->roll)
 	{
 		flags |= UCMDF_ROLL;
-		WriteInt16(cmd.roll, stream);
+		WriteInt16(stream, cmd.roll);
 	}
 
 	// Write the packing bits
-	WriteInt8(flags, flagsPosition);
+	stream.WriteReserved<uint8_t>("flags", flags);
 }
 
-void WriteUserCmdMessage(const usercmd_t& cmd, const usercmd_t* basis, TArrayView<uint8_t>& stream)
+void WriteUserCmdMessage(const usercmd_t& cmd, const usercmd_t* basis, ByteWriter& stream)
 {
 	if (basis == nullptr)
 	{
@@ -189,7 +187,7 @@ void WriteUserCmdMessage(const usercmd_t& cmd, const usercmd_t* basis, TArrayVie
 			|| cmd.pitch || cmd.yaw || cmd.roll
 			|| cmd.forwardmove || cmd.sidemove || cmd.upmove)
 		{
-			WriteInt8(DEM_USERCMD, stream);
+			WriteInt8(stream, DEM_USERCMD);
 			PackUserCmd(cmd, basis, stream);
 			return;
 		}
@@ -198,51 +196,47 @@ void WriteUserCmdMessage(const usercmd_t& cmd, const usercmd_t* basis, TArrayVie
 			|| cmd.yaw != basis->yaw || cmd.pitch != basis->pitch || cmd.roll != basis->roll
 			|| cmd.forwardmove != basis->forwardmove || cmd.sidemove != basis->sidemove || cmd.upmove != basis->upmove)
 	{
-		WriteInt8(DEM_USERCMD, stream);
+		WriteInt8(stream, DEM_USERCMD);
 		PackUserCmd(cmd, basis, stream);
 		return;
 	}
 
-	WriteInt8(DEM_EMPTYUSERCMD, stream);
+	WriteInt8(stream, DEM_EMPTYUSERCMD);
 }
 
 // Reads through the user command without actually setting any of its info. Used to get the size
 // of the command when getting the length of the stream.
-void SkipUserCmdMessage(TArrayView<uint8_t>& stream)
+void SkipUserCmdMessage(ByteReader& stream)
 {
 	while (true)
 	{
-		const uint8_t type = ReadInt8(stream);
+		const auto type = ReadInt8(stream);
 		if (type == DEM_USERCMD)
 		{
-			int skip = 1;
-			if (stream[0] & UCMDF_PITCH)
-				skip += 2;
-			if (stream[0] & UCMDF_YAW)
-				skip += 2;
-			if (stream[0] & UCMDF_FORWARDMOVE)
-				skip += 2;
-			if (stream[0] & UCMDF_SIDEMOVE)
-				skip += 2;
-			if (stream[0] & UCMDF_UPMOVE)
-				skip += 2;
-			if (stream[0] & UCMDF_ROLL)
-				skip += 2;
-			if (stream[0] & UCMDF_BUTTONS)
+			const auto flags = ReadInt8(stream);
+			if (flags & UCMDF_BUTTONS)
 			{
-				AdvanceStream(stream, 1);
-				if (stream[0] & MoreButtons)
+				if (ReadInt8(stream) & MoreButtons)
 				{
-					AdvanceStream(stream, 1);
-					if (stream[0] & MoreButtons)
+					if (ReadInt8(stream) & MoreButtons)
 					{
-						AdvanceStream(stream, 1);
-						if (stream[0] & MoreButtons)
-							AdvanceStream(stream, 1);
+						if (ReadInt8(stream) & MoreButtons)
+							SkipInt8(stream);
 					}
 				}
 			}
-			AdvanceStream(stream, skip);
+			if (flags & UCMDF_PITCH)
+				SkipInt16(stream);
+			if (flags & UCMDF_YAW)
+				SkipInt16(stream);
+			if (flags & UCMDF_FORWARDMOVE)
+				SkipInt16(stream);
+			if (flags & UCMDF_SIDEMOVE)
+				SkipInt16(stream);
+			if (flags & UCMDF_UPMOVE)
+				SkipInt16(stream);
+			if (flags & UCMDF_ROLL)
+				SkipInt16(stream);
 			break;
 		}
 		else if (type == DEM_EMPTYUSERCMD)
@@ -256,27 +250,21 @@ void SkipUserCmdMessage(TArrayView<uint8_t>& stream)
 	}
 }
 
-void ReadUserCmdMessage(TArrayView<uint8_t>& stream, int player, int tic)
+void ReadUserCmdMessage(ByteReader& stream, int player, int tic)
 {
 	const int ticMod = tic % BACKUPTICS;
 
 	auto& curTic = ClientStates[player].Tics[ticMod];
 	usercmd_t& ticCmd = curTic.Command;
 
-	const uint8_t* start = stream.Data();
-
 	// Skip until we reach the player command. Event data will get read off once the
 	// tick is actually executed.
-	int type;
+	int type = DEM_BAD;
 	while ((type = ReadInt8(stream)) != DEM_USERCMD && type != DEM_EMPTYUSERCMD)
 		Net_SkipCommand(type, stream);
 
-	// Subtract a byte to account for the fact the stream head is now sitting on the
-	// user command. This gets cleared first because it previously got cleared after
-	// executing but that breaks packet-server mode and I have no idea what side effects
-	// might happen if it's not wiped first.
-	curTic.Data.SetData(nullptr, 0u);
-	curTic.Data.SetData(start, int(stream.Data() - start - 1));
+	curTic.Data.Reset();
+	curTic.Data.WriteBytes(stream.GetParsed());
 
 	if (type == DEM_USERCMD)
 	{
@@ -298,48 +286,42 @@ void RunPlayerCommands(int player, int tic)
 	if (gametic % TicDup)
 		return;
 
-	auto& data = ClientStates[player].Tics[tic % BACKUPTICS].Data;
-	auto stream = data.GetTArrayView();
-	if (stream.Size())
-	{
-		while (stream.Size() > 0)
-			Net_DoCommand(ReadInt8(stream), stream, player);
-	}
+	ByteReader stream = { ClientStates[player].Tics[tic % BACKUPTICS].Data.GetStream() };
+	while (!stream.EndOfStream())
+		Net_DoCommand(ReadInt8(stream), stream, player);
 }
 
 // Demo related functionality
 
-uint8_t* streamPos = nullptr;
-
 // Write the header of an IFF chunk and leave space
 // for the length field.
-void StartChunk(int id, TArrayView<uint8_t>& stream)
+void StartChunk(ByteWriter& stream, int id)
 {
-	WriteInt32(id, stream);
-	streamPos = stream.Data();
-	AdvanceStream(stream, 4);
+	WriteInt32(stream, id);
+	if (!stream.Reserve<int32_t>("chunksize"))
+		I_FatalError("Failed to reserve size data for demo file");
+	stream.Mark();
 }
 
 // Write the length field for the chunk and insert
-// pad byte if the chunk is odd-sized.
-void FinishChunk(TArrayView<uint8_t>& stream)
+// pad byte if the chunk is odd-sized (some old systems
+// expected streams to always be even sized).
+void FinishChunk(ByteWriter& stream)
 {
-	if (streamPos == nullptr)
-		return;
-
-	int len = int(stream.Data() - streamPos - 4);
-	auto streamPosView = TArrayView<uint8_t>(streamPos, 4);
-	WriteInt32(len, streamPosView);
-	if (len & 1)
-		WriteInt8(0, stream);
-
-	streamPos = nullptr;
+	const size_t total = stream.Size(true);
+	stream.UndoMark();
+	if (!stream.WriteReserved<int32_t>("chunksize", total))
+		I_FatalError("Failed to write size data for demo file");
+	if (total & 1)
+		WriteInt8(stream, 0);
 }
 
 // Skip past an unknown chunk. *stream should be
 // pointing to the chunk's length field.
-void SkipChunk(TArrayView<uint8_t>& stream)
+void SkipChunk(ByteReader& stream)
 {
-	int len = ReadInt32(stream);
-	AdvanceStream(stream, len + (len & 1));
+	const auto total = ReadInt32(stream);
+	stream.SkipBytes(total);
+	if (total & 1)
+		SkipInt8(stream);
 }
